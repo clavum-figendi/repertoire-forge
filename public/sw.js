@@ -1,11 +1,11 @@
 const BASE = new URL('./', self.location.href);
 const PREFIX = `repertoire-forge:${BASE.pathname}:`;
-const CACHE = `${PREFIX}6`;
+const CACHE = `${PREFIX}7`;
 const localURL = path => new URL(path, BASE).href;
 self.addEventListener('install', event => {
   event.waitUntil((async () => {
     const cache = await caches.open(CACHE);
-    await cache.addAll(['./','index.html','manifest.webmanifest','credits.html','engine/stockfish-17.1-lite-single-03e3232.js','engine/stockfish-17.1-lite-single-03e3232.wasm','vendor/sql-wasm.wasm'].map(localURL));
+    await cache.addAll(['./','index.html','manifest.webmanifest','credits.html','engine/stockfish-17.1-lite-single-03e3232.js','engine/stockfish-17.1-lite-single-03e3232.wasm','vendor/sql-wasm.wasm',...['w','b'].flatMap(c=>[...'kqrbnp'].map(t=>`pieces/${c}${t}.svg`))].map(localURL));
     // Read Vite's built entry points from production HTML; never assume hashed filenames.
     const html = await (await cache.match(localURL('index.html'))).text();
     const assets = [...html.matchAll(/(?:src|href)=["']([^"']+\.(?:js|css))["']/g)].map(m => new URL(m[1], BASE).href);

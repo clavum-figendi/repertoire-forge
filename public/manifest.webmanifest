@@ -1,1 +1,1 @@
-{"id":"./","name":"Repertoire Forge","short_name":"Forge","description":"A local-first chess repertoire laboratory","start_url":"./","scope":"./","display":"standalone","background_color":"#f4f2ec","theme_color":"#526951","lang":"en"}
+{"id":"./","name":"Repertoire Forge","short_name":"Forge","description":"A chess repertoire grown from your own games","start_url":"./","scope":"./","display":"standalone","background_color":"#eef0f3","theme_color":"#2c4a73","lang":"en","icons":[{"src":"pieces/wn.svg","sizes":"any","type":"image/svg+xml","purpose":"any"}]}

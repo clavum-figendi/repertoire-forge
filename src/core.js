@@ -188,78 +188,119 @@ function theorySkip(data, uci, turn, settings) {
   const expected = entry => (entry[turn === 'w' ? 'white' : 'black'] + entry.draws / 2) / total(entry);
   return expected(data) - expected(candidate) <= settings.maxTheoryDrop;
 }
-export async function backsolve(input, { settings = {}, evaluate, theory, onProgress, signal } = {}) {
+function isUserSide(line, turn, settings) {
+  const user = settings.username.trim().toLowerCase();
+  if (!user) return null;
+  return (turn === 'w' ? line.white : line.black)?.toLowerCase() === user;
+}
+/**
+ * Grow a repertoire from game lines. Each line is followed until its first mistake (by either
+ * side); the mistake and its best reply are kept, later moves are pruned.
+ * Cards (positions where the trained side is to move) answer with the move *you* played when it
+ * was sound (most frequent first), the engine's move when you erred ('fix'), and the punishing
+ * move after an opponent's mistake ('punish'). `cache`/`theoryCache` (plain objects) persist
+ * analysis between runs so a growing archive only analyses new positions.
+ */
+export async function backsolve(input, { settings = {}, evaluate, theory, onProgress, signal, cache: stored = {}, theoryCache: storedTheory = {} } = {}) {
   const s = settingsFor(settings);
   if (typeof evaluate !== 'function') throw new Error('A real engine evaluator is required');
   abort(signal);
   const lines = sourceLines(input, s.maxPly);
   const output = emptyGraph(input.nodes[input.root]?.fen || START);
   output.games = input.games; output.warnings = [...(input.warnings || [])];
-  const cache = new Map(), theoryCache = new Map(), cards = new Map();
-  const stats = { analyzed: 0, theorySkipped: 0, mistakes: 0, lines: 0, cards: 0, truncated: 0 };
+  const cache = new Map(), theoryCache = new Map(), positions = new Map(), mistakes = new Map();
+  const stats = { analyzed: 0, reused: 0, theorySkipped: 0, mistakes: 0, yourMistakes: 0, opponentMistakes: 0, punished: 0, missed: 0, lines: 0, cards: 0, truncated: 0 };
   let work = 0;
   async function analyze(fen) {
     abort(signal);
     const key = positionKey(fen);
     if (!cache.has(key)) {
       if (cache.size >= 20000) throw new Error('Analysis position limit exceeded');
-      const value = await interruptible(() => evaluate(fen, s), signal); abort(signal);
+      const old = stored[key];
+      let value;
+      if (old && old.source === 'stockfish' && old.depth >= s.depth && (Number.isFinite(old.scoreCp) || Number.isFinite(old.mate))) { value = old; stats.reused++; }
+      else { value = await interruptible(() => evaluate(fen, s), signal); abort(signal); stats.analyzed++; }
       if (!value || value.source !== 'stockfish' || (!Number.isFinite(value.scoreCp) && !Number.isFinite(value.mate))) throw new Error('Invalid Stockfish evaluation');
       const chess = new Chess(fen);
       if (chess.moves().length) {
         if (!value.bestMove || !/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(value.bestMove)) throw new Error('Engine omitted a legal UCI best move');
         move(chess, value.bestMove);
       }
-      cache.set(key, structuredClone(value)); stats.analyzed++;
+      cache.set(key, structuredClone(value)); stored[key] = structuredClone(value);
     }
     const evaluation = cache.get(key);
     node(output, fen).analysis = evaluation;
     return evaluation;
   }
-  function card(fen, evaluation, line, source = 'stockfish') {
-    const chess = new Chess(fen);
-    if (!evaluation.bestMove || !allowedSide(line, chess.turn(), s)) return;
-    const m = move(chess, evaluation.bestMove), key = positionKey(fen);
-    if (!cards.has(key)) cards.set(key, {id:key, fen, uci:uciOf(m), san:m.san, source, due:Date.now(), interval:0, repetitions:0, ease:2.5, lapses:0});
+  function position(fen) {
+    const key = positionKey(fen);
+    if (!positions.has(key)) positions.set(key, { key, fen, plays: new Map(), best: null, punish: false, seen: 0 });
+    return positions.get(key);
+  }
+  function record(fen, uci, ok, extra = {}) {
+    const p = position(fen), entry = p.plays.get(uci) || { uci, count: 0, ok: true };
+    entry.count++; entry.ok &&= ok; Object.assign(entry, extra); p.plays.set(uci, entry); p.seen++;
   }
   for (const line of lines) {
     abort(signal);
     const chess = new Chess(line.fen || input.nodes[line.root || input.root].fen);
     const resultLine = {...line, moves:[]}, seen = new Set();
-    delete resultLine.mistakePly;
+    for (const k of ['mistakePly', 'mistakeBy', 'mistakeLoss', 'punished']) delete resultLine[k];
     node(output, chess.fen());
     for (const uci of line.moves.slice(0,s.maxPly)) {
       abort(signal);
       if (++work > 200000) throw new Error('Backsolve work limit exceeded');
       if (work % 128 === 0) { await new Promise(resolve=>setTimeout(resolve,0)); abort(signal); }
-      const fen = chess.fen(), key = positionKey(fen), ply = resultLine.moves.length;
+      const fen = chess.fen(), key = positionKey(fen), ply = resultLine.moves.length, turn = chess.turn();
       if (seen.has(key)) { stats.truncated++; break; }
       seen.add(key);
+      const trained = allowedSide(line, turn, s);
       let skip = false;
       if (theory && ply < s.theoryPlies) {
-        if (!theoryCache.has(key)) {
-          const data = await interruptible(() => theory(fen), signal); abort(signal);
-          theoryCache.set(key, data);
+        const tkey = key;
+        if (!theoryCache.has(tkey)) {
+          const data = storedTheory[tkey] || await interruptible(() => theory(fen), signal); abort(signal);
+          theoryCache.set(tkey, data); storedTheory[tkey] = data;
         }
-        const data = theoryCache.get(key);
-        skip = theorySkip(data, uci, chess.turn(), s);
+        const data = theoryCache.get(tkey);
+        skip = theorySkip(data, uci, turn, s);
         node(output, fen).theory = structuredClone(data);
       }
       const parent = skip ? null : await analyze(fen);
       const edge = connect(output, chess, uci, 1);
       resultLine.moves.push(edge.uci);
-      if (skip) { stats.theorySkipped++; continue; }
-      card(fen, parent, line);
+      if (skip) { stats.theorySkipped++; if (trained) record(fen, edge.uci, true, { theory: true }); continue; }
       const child = await analyze(chess.fen());
       const loss = score(parent) + score(child);
-      if (edge.uci !== parent.bestMove && loss > s.mistakeCp) {
+      const mistake = edge.uci !== parent.bestMove && loss > s.mistakeCp;
+      if (trained) { const p = position(fen); p.best = parent.bestMove; record(fen, edge.uci, !mistake, mistake ? { loss } : {}); }
+      if (mistake) {
         stats.mistakes++;
-        resultLine.mistakePly = ply;
+        const you = isUserSide(line, turn, s) ?? trained;
+        stats[you ? 'yourMistakes' : 'opponentMistakes']++;
+        Object.assign(resultLine, { mistakePly: ply, mistakeBy: you ? 'you' : 'opponent', mistakeLoss: Math.round(Math.min(loss, 100000)) });
+        const id = key + ':' + edge.uci;
+        const m = mistakes.get(id) || { id, key, fen, uci: edge.uci, san: edge.san, best: parent.bestMove, bestSan: sanOf(fen, parent.bestMove), loss: Math.round(Math.min(loss, 100000)), by: you ? 'you' : 'opponent', count: 0, punished: 0, missed: 0, games: [] };
+        m.count++; if (line.gameId && m.games.length < 20) m.games.push(line.gameId);
+        mistakes.set(id, m);
         if (child.bestMove && chess.moves().length) {
-          card(chess.fen(), child, line);
+          const replyFen = chess.fen(), replyTrained = allowedSide(line, chess.turn(), s);
+          m.reply ||= child.bestMove; m.replySan ||= sanOf(replyFen, child.bestMove);
           const refutation = connect(output, chess, child.bestMove, 1);
           refutation.refutation = true;
           resultLine.moves.push(refutation.uci);
+          if (replyTrained) { const p = position(replyFen); p.best = child.bestMove; p.punish = p.punish || !you; p.seen++; }
+          // Did the player actually punish it? Judge the real reply against the best one.
+          const actual = line.moves[ply + 1];
+          if (!you && actual && replyTrained) {
+            let ok = actual === child.bestMove;
+            if (!ok) {
+              const board = new Chess(replyFen);
+              try { move(board, actual); ok = score(child) + score(await analyze(board.fen())) <= s.mistakeCp; } catch { ok = false; }
+            }
+            m[ok ? 'punished' : 'missed']++; stats[ok ? 'punished' : 'missed']++;
+            resultLine.punished = ok;
+          }
         }
         break;
       }
@@ -271,11 +312,26 @@ export async function backsolve(input, { settings = {}, evaluate, theory, onProg
   // Position identity is global; lines are the authoritative path provenance.
   // Consumers must traverse lines, not recombine edges, after pruning.
   for (const n of Object.values(output.nodes)) n.visits = input.nodes[n.key]?.visits || 0;
-  stats.cards = cards.size;
+  const cards = [];
+  for (const p of positions.values()) {
+    const sound = [...p.plays.values()].filter(x => x.ok).sort((a, b) => b.count - a.count || (a.uci < b.uci ? -1 : 1));
+    const errors = [...p.plays.values()].filter(x => !x.ok).sort((a, b) => b.count - a.count);
+    let uci, source, kind;
+    if (p.punish && p.best) { uci = p.best; source = 'stockfish'; kind = 'punish'; }
+    else if (sound.length) { uci = sound[0].uci; source = sound[0].theory ? 'theory' : 'your games'; kind = 'move'; }
+    else if (p.best) { uci = p.best; source = 'stockfish'; kind = 'fix'; }
+    else continue;
+    const chess = new Chess(p.fen), m = move(chess, uci);
+    const card = { id: p.key, fen: p.fen, uci: uciOf(m), san: m.san, source, kind, seen: p.seen, due: Date.now(), interval: 0, repetitions: 0, ease: 2.5, lapses: 0 };
+    if (errors.length && kind !== 'move') { card.played = errors[0].uci; card.playedSan = sanOf(p.fen, errors[0].uci); card.loss = Math.round(Math.min(errors[0].loss ?? 0, 100000)); }
+    cards.push(card);
+  }
+  stats.cards = cards.length;
   onProgress?.({...stats});
   abort(signal);
-  return {graph:output, cards:[...cards.values()], stats};
+  return {graph:output, cards, stats, mistakes:[...mistakes.values()].sort((a, b) => b.count * Math.min(b.loss, 1000) - a.count * Math.min(a.loss, 1000))};
 }
+function sanOf(fen, uci) { try { return move(new Chess(fen), uci).san; } catch { return uci; } }
 
 export function reviewCard(card, grade, now = Date.now()) {
   if (!['again','hard','good','easy'].includes(grade)) throw new Error('Invalid review grade');

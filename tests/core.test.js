@@ -95,7 +95,8 @@ test('theory skips only high-sample low mover loss, with correct black POV', asy
     return {white:60,draws:0,black:40,moves:legal.map(m=>({uci:m.from+m.to+(m.promotion||''),white:60,draws:0,black:40})),source:'fixture'};
   };
   const skipped=await backsolve(g,{evaluate:async fen=>{calls++;return neutral(fen);},theory});
-  assert.equal(calls,0);assert.equal(skipped.cards.length,0);assert.equal(skipped.stats.theorySkipped,3);
+  assert.equal(calls,0);assert.equal(skipped.stats.theorySkipped,3);
+  assert.equal(skipped.cards.length,3);assert.ok(skipped.cards.every(c=>c.source==='theory'&&c.kind==='move'));
   const black = importPgn('[White "Other"]\n[Black "Me"]\n\n1. e4 e5 *');
   const result = await backsolve(black,{settings:{username:'me'},evaluate:neutral,theory:async fen=>{
     const d=await theory(fen);
@@ -184,4 +185,51 @@ test('manual moves require UCI and cancellation in progress is honored', async (
   assert.throws(()=>addMove(graph,graph.root,'d4'),/UCI/);
   const controller=new AbortController();
   await assert.rejects(backsolve(graph,{evaluate:neutral,signal:controller.signal,onProgress:()=>controller.abort()}),{name:'AbortError'});
+});
+
+// Fixture engine: scores from a table keyed by position (side to move), best move from a table.
+function table(scores, bests = {}) {
+  return async fen => { const k = positionKey(fen), legal = new Chess(fen).moves({verbose:true}).map(m=>m.from+m.to+(m.promotion||''));
+    return { bestMove: bests[k] || legal[0] || null, scoreCp: scores[k] ?? 0, depth: 14, source: 'stockfish' }; };
+}
+test('cards keep your own sound moves and replace only your mistakes', async () => {
+  const g = importPgn('[White "Me"]\n[Black "Opp"]\n\n1. e4 e5 2. Nf3 Nc6 3. Bc4 Nd4 *\n\n[White "Me"]\n[Black "Opp"]\n\n1. e4 e5 2. Nf3 d6 3. Bc4 *');
+  const bests = { [g.root]: 'd2d4', [keyAfter('e4','e5')]: 'b1c3', [keyAfter('e4','e5','Nf3','Nc6')]: 'f1b5', [keyAfter('e4','e5','Nf3','d6')]: 'd2d4' };
+  // After 3.Bc4 in game 2 White has lost 80 cp: a mistake by "Me".
+  const scores = { [keyAfter('e4','e5','Nf3','d6','Bc4')]: 80, [keyAfter('e4','e5','Nf3','d6')]: 0 };
+  const r = await backsolve(g, { settings: { username: 'me' }, evaluate: table(scores, bests) });
+  const card = id => r.cards.find(c => c.id === id);
+  assert.equal(card(g.root).uci, 'e2e4'); assert.equal(card(g.root).source, 'your games'); assert.equal(card(g.root).seen, 2);
+  assert.equal(card(keyAfter('e4','e5')).uci, 'g1f3', 'your move, not the engine favourite');
+  const fix = card(keyAfter('e4','e5','Nf3','d6'));
+  assert.equal(fix.kind, 'fix'); assert.equal(fix.uci, 'd2d4'); assert.equal(fix.playedSan, 'Bc4'); assert.equal(fix.loss, 80);
+  assert.ok(r.cards.every(c => new Chess(c.fen).turn() === 'w'));
+  assert.equal(r.stats.yourMistakes, 1);
+  assert.equal(r.mistakes[0].by, 'you'); assert.equal(r.mistakes[0].bestSan, 'd4');
+});
+test("opponents' mistakes become punish cards and missed punishments are reported", async () => {
+  const pgn = (reply) => `[White "Me"]\n[Black "Opp"]\n\n1. e4 f6 2. ${reply} *`;
+  const g = importPgn(pgn('d4') + '\n\n' + pgn('Nc3'));
+  const afterF6 = keyAfter('e4','f6');
+  // 1...f6 loses 150 cp for Black; best reply d4; Nc3 throws 120 of it away.
+  const scores = { [afterF6]: 150, [keyAfter('e4','f6','Nc3')]: -30, [keyAfter('e4','f6','d4')]: -150 };
+  const r = await backsolve(g, { settings: { username: 'me' }, evaluate: table(scores, { [afterF6]: 'd2d4', [keyAfter('e4')]: 'e7e5' }) });
+  const punish = r.cards.find(c => c.id === afterF6);
+  assert.equal(punish.kind, 'punish'); assert.equal(punish.san, 'd4');
+  const m = r.mistakes.find(x => x.san === 'f6');
+  assert.equal(m.by, 'opponent'); assert.equal(m.replySan, 'd4'); assert.equal(m.count, 2); assert.equal(m.punished, 1); assert.equal(m.missed, 1);
+  assert.equal(r.stats.punished, 1); assert.equal(r.stats.missed, 1);
+});
+test('a stored analysis cache makes regrowing only analyse new positions', async () => {
+  const cache = {};
+  let calls = 0;
+  const evaluate = async fen => { calls++; return neutral(fen); };
+  await backsolve(importPgn('1. e4 e5 2. Nf3 *'), { evaluate, cache });
+  const first = calls;
+  const more = importPgn('1. e4 e5 2. Nf3 *\n\n1. e4 e5 2. Nc3 *');
+  const r = await backsolve(more, { evaluate, cache });
+  assert.equal(calls - first, 1, 'only the position after 2.Nc3 is new');
+  assert.ok(r.stats.reused > 0);
+  calls = 0; await backsolve(more, { evaluate, cache, settings: { depth: 18 } });
+  assert.ok(calls > 0, 'deeper settings ignore shallower cached results');
 });

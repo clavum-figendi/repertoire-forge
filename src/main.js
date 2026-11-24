@@ -1,314 +1,850 @@
 import { Chess } from 'chess.js';
-import { DEFAULT_SETTINGS, positionKey, importPgn, backsolve, reviewCard, exportPgn, addMove } from './core.js';
+import { positionKey, importPgn, backsolve, reviewCard, exportPgn, addMove } from './core.js';
 import { createEngine, getTheory, fetchGames } from './services.js';
 import { exportAnki, exportCsv, download } from './export.js';
-import {startDrill, advanceDrill, drillChoices, chooseDrillReply, boardFlipped} from './drill.js';
-import {predictMaia,MAIA_MODEL_BYTES,MAIA_RUNTIME_BYTES,MAIA_RATING} from './maia.js';
-import {appendArchiveBatch} from './archive-workspace.js';
-import {cloudBase,cloudRequest,DEFAULT_CLOUD_URL} from './cloud-client.js';
+import { startDrill, advanceDrill, drillChoices, chooseDrillReply } from './drill.js';
+import { predictMaia, MAIA_MODEL_BYTES, MAIA_RUNTIME_BYTES, MAIA_RATING } from './maia.js';
+import { appendArchiveBatch } from './archive-workspace.js';
+import { cloudBase, cloudRequest, DEFAULT_CLOUD_URL } from './cloud-client.js';
+import { mountBoard, miniBoard } from './board.js';
+import { DEFAULTS, validateGraph, validateCards, cleanMistakes, cleanCache, cleanTheory, boundedSettings, cleanProfile } from './validate.js';
+import { detectIdentity, linesForSide, trainingQueue, intervalPreview, contextOf, moveText, streak, coverage, dayKey } from './insights.js';
 import './style.css';
 
-const SAMPLE = '[Event "Sample · Italian opening"]\n[White "Sample White"]\n[Black "Sample Black"]\n[Result "*"]\n\n1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 (3... Nf6 4. d3) 4. c3 Nf6 5. d3 d6 *';
-const glyphs = { wk:'♔', wq:'♕', wr:'♖', wb:'♗', wn:'♘', wp:'♙', bk:'♚', bq:'♛', br:'♜', bb:'♝', bn:'♞', bp:'♟' };
-const pieceNames = { k:'king', q:'queen', r:'rook', b:'bishop', n:'knight', p:'pawn' };
-const $ = (s) => document.querySelector(s);
-const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' }[c]));
-function blankGraph() { const fen = new Chess().fen(); const key = positionKey(fen); return { version:1, root:key, nodes:{[key]:{key,fen,visits:0,edges:[]}}, games:0, warnings:[] }; }
-const state = { cloudJob:null, maiaAllowed:false, archive:null, drill:null, drillSide:'w', sourceGraph:null, draft:'', graph:blankGraph(), cards:[], book:null, settings:{...DEFAULT_SETTINGS}, workspace:'Backsolve', path:[], flipped:false, selected:null, revealed:false, reviewId:null, busy:false, controller:null, engine:null, progress:'', notice:'', error:'', inspection:null, source:'masters' };
-let db;
-async function openStore() {
-  return new Promise((resolve,reject) => { const req = indexedDB.open('repertoire-forge',1); req.onupgradeneeded = () => req.result.createObjectStore('state'); req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
+const SAMPLE = `[Event "Sample"]\n[White "You"]\n[Black "Rival"]\n[Result "0-1"]\n\n1. e4 e5 2. Nf3 Nc6 3. Bc4 Nd4 4. Nxe5 Qg5 5. Nxf7 Qxg2 6. Rf1 Qxe4+ 7. Be2 Nf3# 0-1\n\n[Event "Sample"]\n[White "Rival"]\n[Black "You"]\n[Result "0-1"]\n\n1. d4 d5 2. c4 e6 3. Nc3 Nf6 4. Bg5 Be7 5. e3 O-O 6. Nf3 h6 7. Bh4 b6 0-1\n\n[Event "Sample"]\n[White "You"]\n[Black "Rival"]\n[Result "1/2-1/2"]\n\n1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. c3 Nf6 5. d3 d6 6. O-O O-O 1/2-1/2\n\n[Event "Sample"]\n[White "You"]\n[Black "Rival"]\n[Result "1-0"]\n\n1. e4 e5 2. Nf3 f6 3. Nxe5 fxe5 4. Qh5+ Ke7 5. Qxe5+ Kf7 6. Bc4+ d5 7. Bxd5+ Kg6 8. h4 h5 9. Bxb7 1-0\n\n[Event "Sample"]\n[White "Rival"]\n[Black "You"]\n[Result "1-0"]\n\n1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 Nf6 5. Nc3 g6 6. Be3 Bg7 7. f3 O-O 8. Qd2 Nc6 9. Bc4 Nxd4 10. Bxd4 Be6 1-0`;
+const $ = s => document.querySelector(s);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const START_FEN = new Chess().fen();
+function blankGraph() { const key = positionKey(START_FEN); return { version: 1, root: key, nodes: { [key]: { key, fen: START_FEN, visits: 0, edges: [] } }, games: 0, warnings: [], lines: [] }; }
+
+const state = {
+  view: 'home', graph: blankGraph(), sourceGraph: null, cards: [], mistakes: [], book: null, settings: { ...DEFAULTS }, source: 'masters', draft: '',
+  profile: null, analysisCache: {}, theoryCache: {}, reviewLog: [], grownAt: 0, grownGames: 0,
+  side: 'w', path: [], inspection: null, leaksTab: 'you',
+  trainMode: 'review', reviewId: null, answer: null, session: { done: 0, right: 0 }, drill: null, drillSide: 'w',
+  busy: false, task: '', controller: null, engine: null, progress: null, notice: '', error: '', storageError: '',
+  cloudJob: null, maiaAllowed: false, archive: null,
+};
+let db, board = null;
+
+// ---------- persistence ----------
+const openStore = () => new Promise((resolve, reject) => { const req = indexedDB.open('repertoire-forge', 1); req.onupgradeneeded = () => req.result.createObjectStore('state'); req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
+function snapshot(overrides = {}) {
+  return { draft: state.draft, graph: state.graph, sourceGraph: state.sourceGraph, cards: state.cards, mistakes: state.mistakes, book: state.book, settings: state.settings, source: state.source,
+    profile: state.profile, analysisCache: state.analysisCache, theoryCache: state.theoryCache, reviewLog: state.reviewLog.slice(-5000), grownAt: state.grownAt, grownGames: state.grownGames, ...overrides };
 }
-async function persist(overrides={}) {
+async function persist(overrides) {
   if (!db) throw new Error('IndexedDB is unavailable');
-  const data = { draft:state.draft, graph:state.graph, sourceGraph:state.sourceGraph, cards:state.cards, book:state.book, settings:state.settings, source:state.source, ...overrides };
-  await new Promise((resolve,reject) => { const tx = db.transaction('state','readwrite'); tx.objectStore('state').put(data,'workspace'); tx.oncomplete=resolve; tx.onerror=()=>reject(tx.error); });
+  const data = snapshot(overrides);
+  await new Promise((resolve, reject) => { const tx = db.transaction('state', 'readwrite'); tx.objectStore('state').put(data, 'workspace'); tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); });
+}
+async function save() { try { await persist(); state.storageError = ''; } catch (e) { state.storageError = `Could not save on this device: ${e.message}. Download a backup from Settings.`; renderNotice(); } }
+
+// ---------- derived data ----------
+const sanOf = (fen, uci) => { try { return new Chess(fen).move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] }).san; } catch { return uci; } };
+const you = () => state.settings.username || state.profile?.username || '';
+const queue = () => trainingQueue(state.cards, { newPerDay: state.settings.newPerDay, introducedToday: state.reviewLog.filter(e => e.fresh && dayKey(e.t) === dayKey()).length });
+const cardFor = key => state.cards.find(c => c.id === key);
+const mistakeMap = () => new Map(state.mistakes.map(m => [m.id, m]));
+const rootFen = () => state.graph.nodes[state.graph.root]?.fen || START_FEN;
+const sideLines = () => linesForSide((state.graph.lines || []).filter(l => (l.root || state.graph.root) === state.graph.root), state.side, you());
+function pathUcis(path = state.path) {
+  const ucis = []; let previous = state.graph.root;
+  for (const target of path) { const edge = state.graph.nodes[previous]?.edges.find(e => e.to === target); if (!edge) return null; ucis.push(edge.uci); previous = target; }
+  return ucis;
 }
 function currentKey() { return state.path.at(-1) || state.graph.root; }
-function currentNode() { return state.graph.nodes[currentKey()] || state.graph.nodes[state.graph.root]; }
-function visibleEdges(key=currentKey(),path=state.path) {
-  const edges=state.graph.nodes[key]?.edges||[];
-  if(!Array.isArray(state.graph.lines))return edges;
-  const ucis=[];let previous=state.graph.root;
-  for(const target of path){const edge=state.graph.nodes[previous]?.edges.find(e=>e.to===target);if(!edge)return [];ucis.push(edge.uci);previous=target;}
-  const allowed=new Set(state.graph.lines.filter(line=>(line.root||state.graph.root)===state.graph.root&&ucis.every((uci,i)=>line.moves[i]===uci)).map(line=>line.moves[ucis.length]).filter(Boolean));
-  return edges.filter(e=>allowed.has(e.uci));
+function currentFen() { return state.graph.nodes[currentKey()]?.fen || rootFen(); }
+/** Continuations from the current path that actually occur in (pruned) lines for this side. */
+function continuations() {
+  const ucis = pathUcis();
+  if (!ucis) return [];
+  const counts = new Map();
+  for (const line of sideLines()) {
+    if (!ucis.every((u, i) => line.moves[i] === u) || line.moves.length <= ucis.length) continue;
+    const uci = line.moves[ucis.length];
+    const entry = counts.get(uci) || { uci, count: 0, refutation: false, mistake: false, manual: false };
+    entry.count++;
+    if (line.mistakePly === ucis.length) entry.mistake = line.mistakeBy || true;
+    if (line.mistakePly === ucis.length - 1) entry.refutation = true;
+    if (line.manual) entry.manual = true;
+    counts.set(uci, entry);
+  }
+  const node = state.graph.nodes[currentKey()];
+  return [...counts.values()].map(e => ({ ...e, san: node?.edges.find(x => x.uci === e.uci)?.san || sanOf(currentFen(), e.uci), to: node?.edges.find(x => x.uci === e.uci)?.to })).filter(e => e.to).sort((a, b) => b.count - a.count);
 }
-function dueCards() { return state.cards.filter(c => c.due <= Date.now()); }
-function review() { return state.cards.find(c=>c.id===state.reviewId) || dueCards()[0]; }
-function boardFen() { return state.workspace==='Play' && state.drill ? state.drill.fen : state.workspace==='Memorize' && review() ? review().fen : currentNode().fen; }
-function notify(message,error=false) { state.error=error?message:''; state.notice=error?'':message; renderNotice(); }
-function renderNotice() { const error=[state.error,state.storageError].filter(Boolean).join(' ');$('#notification').innerHTML = error ? `<div role="alert" class="message error">${esc(error)}</div>` : state.notice ? `<div role="status" class="message">${esc(state.notice)}</div>`:''; }
-async function save() { try { await persist();state.storageError=''; } catch(e) { state.storageError=`Could not save locally: ${e.message}. Download a JSON backup.`;renderNotice(); } }
-function summary() { const nodes=Object.values(state.graph.nodes); return `${state.graph.games} game${state.graph.games===1?'':'s'} · ${nodes.length} positions · ${state.cards.length} cards`; }
+const plural = (n, word, many = word + 's') => `${n} ${n === 1 ? word : many}`;
+/** Positions still to analyse in games added since the last analysis (0 when up to date). */
+const estimatePositions = () => {
+  const source = state.sourceGraph || state.graph, seen = new Set();
+  if (source.games <= state.grownGames) return 0;
+  for (const line of source.lines || []) {
+    if (line.game !== undefined && line.game < state.grownGames) continue;
+    const chess = new Chess(line.fen || source.nodes[line.root || source.root]?.fen || START_FEN);
+    for (const uci of line.moves.slice(0, state.settings.maxPly)) {
+      const k = positionKey(chess.fen()); if (!state.analysisCache[k]) seen.add(k);
+      try { chess.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] }); } catch { break; }
+    }
+    if (seen.size > 20000) break;
+  }
+  return seen.size;
+};
 
-const navIcons = ['<path d="M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4"/>','<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="7" r="2"/><path d="M6 7v10m0-4h6a6 6 0 0 0 6-4"/>','<path d="M8 3h9a2 2 0 0 1 2 2v12H8a2 2 0 0 0 0 4h11M8 3a3 3 0 0 0-3 3v13m4-10h6"/>','<path d="M12 16V4m-4 4 4-4 4 4M4 15v5h16v-5"/>'].map(path=>`<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${path}</svg>`);
-const playIcon='<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M7 4v16l13-8Z"/></svg>';
+// ---------- shell ----------
+const ICONS = {
+  home: '<path d="M4 11 12 4l8 7v8a1 1 0 0 1-1 1h-4v-6h-6v6H5a1 1 0 0 1-1-1z"/>',
+  repertoire: '<circle cx="6" cy="5" r="2"/><circle cx="6" cy="19" r="2"/><circle cx="18" cy="8" r="2"/><path d="M6 7v10M6 13c0-3 4-3 6-3h4"/>',
+  leaks: '<path d="M12 3s6 6.5 6 11a6 6 0 0 1-12 0c0-4.5 6-11 6-11z"/><path d="M10 15a2 2 0 0 0 2 2"/>',
+  train: '<path d="M13 3 5 13h6l-1 8 8-10h-6z"/>',
+  games: '<rect x="4" y="4" width="16" height="16" rx="2"/><path d="M4 9h16M9 4v16"/>',
+  gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2.5v3M12 18.5v3M21.5 12h-3M5.5 12h-3M18.7 5.3l-2.1 2.1M7.4 16.6l-2.1 2.1M18.7 18.7l-2.1-2.1M7.4 7.4 5.3 5.3"/>',
+  sync: '<path d="M20 11a8 8 0 0 0-14.3-4.9L4 8M4 4v4h4M4 13a8 8 0 0 0 14.3 4.9L20 16M20 20v-4h-4"/>',
+  upload: '<path d="M12 16V4M7 9l5-5 5 5M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4"/>',
+  play: '<path d="M7 4v16l13-8z"/>',
+  flip: '<path d="M7 4v16M7 4 4 7M7 4l3 3M17 20V4M17 20l-3-3M17 20l3-3"/>',
+  first: '<path d="M6 5v14M18 6l-7 6 7 6"/>', back: '<path d="M15 6l-6 6 6 6"/>', next: '<path d="M9 6l6 6-6 6"/>', last: '<path d="M18 5v14M6 6l7 6-7 6"/>',
+  check: '<path d="M5 12.5 10 17l9-10"/>', x: '<path d="M6 6l12 12M18 6 6 18"/>', eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+  search: '<circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5"/>', book: '<path d="M4 5a2 2 0 0 1 2-2h14v15H6a2 2 0 0 0-2 2zM4 20a2 2 0 0 0 2 2h14v-4"/>',
+  brain: '<path d="M9 4a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 2 5 3 3 0 0 0 6 1V5a2 2 0 0 0-3-1zM15 4a3 3 0 0 1 3 3 3 3 0 0 1 2 5 3 3 0 0 1-2 5 3 3 0 0 1-6 1"/>',
+  download: '<path d="M12 4v12M7 11l5 5 5-5M4 20h16"/>', flame: '<path d="M12 21a6 6 0 0 0 6-6c0-4-3-6-4-10-2 2-3 4-3 6-1-1-2-2-2-4-2 2-3 5-3 8a6 6 0 0 0 6 6z"/>',
+  target: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="4"/><circle cx="12" cy="12" r=".6"/>', bolt: '<path d="M13 3 5 13h6l-1 8 8-10h-6z"/>',
+  info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8v.5"/>',
+};
+const icon = (name, cls = '') => `<svg class="icon ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
+const VIEWS = [['home', 'Home'], ['repertoire', 'Repertoire'], ['leaks', 'Leaks'], ['train', 'Train'], ['games', 'Games']];
+
 function render() {
-  // All imported strings interpolated into markup are escaped; numeric values are validated at entry.
+  document.documentElement.dataset.theme = state.settings.theme;
+  const due = queue().length, leaks = state.mistakes.filter(m => m.by === 'you').length;
+  const badge = { train: due, leaks };
   $('#app').innerHTML = `
-    <header class="app-header"><a class="brand" href="./" aria-label="Repertoire Forge home"><span class="brand-mark">♞</span><span>REPERTOIRE <b>FORGE</b></span></a><div class="header-tools">${state.busy?'<button class="text-button danger" data-action="cancel" aria-label="Cancel current task">Cancel task ×</button>':''}<button class="icon-button" data-action="settings" aria-label="Settings">⚙</button></div></header>
-    <nav class="workspaces" aria-label="Workspaces">${['Backsolve','Browse','Memorize','Play','Export'].map((w,i)=>`<button data-workspace="${w}" aria-label="${w}" class="${state.workspace===w?'active':''}" aria-current="${state.workspace===w?'page':'false'}">${i===3?playIcon:navIcons[i===4?3:i]}${w}${w==='Memorize'&&dueCards().length?`<span class="badge">${dueCards().length}</span>`:''}</button>`).join('')}</nav>
-    <main data-view="${state.workspace}"><div class="workspace-heading"><h1>${({Backsolve:'Build your repertoire',Browse:'Explore your lines',Memorize:'Practice',Play:'Play the repertoire',Export:'Export'})[state.workspace]}</h1><span class="summary" data-testid="graph-summary">${summary()}</span></div><div id="notification" aria-live="polite"></div>
-    <div class="studio"><section class="board-panel" aria-label="Position workspace"><div class="panel-top"><span>${state.workspace==='Memorize'?'Recall':'Board'}</span>${['Memorize','Play'].includes(state.workspace)?'':'<button class="text-button" data-action="flip" aria-label="Flip board">⇅ Flip board</button>'}</div><div id="board" class="board" role="grid" aria-label="Chess board"></div><div class="board-toolbar ${['Memorize','Play'].includes(state.workspace)?'training-toolbar':''}"><div><button data-action="root" aria-label="First position">|‹</button><button data-action="back" aria-label="Previous position">‹</button><button data-action="next" aria-label="Next position">›</button><button data-action="end" aria-label="Last position">›|</button></div><span data-testid="position-label" id="position-label"></span><button class="text-button" data-action="copy-fen">Copy FEN</button></div><section class="inspector" aria-label="Position analysis" ${['Memorize','Play'].includes(state.workspace)?'hidden':''}><div id="insight">${renderInsight()}</div><div class="insight-actions"><button data-action="evaluate" ${state.busy?'disabled':''}>Analyze position <span>↗</span></button><button data-action="theory" ${state.busy?'disabled':''}>Check theory <span>↗</span></button><button data-action="maia" ${state.busy?'disabled':''}>Maia predictions</button></div></section></section>
-    <section class="command-panel" aria-label="${state.workspace} tools">${({Backsolve:renderBacksolve,Browse:renderBrowse,Memorize:renderMemorize,Play:renderPlay,Export:renderExport})[state.workspace]()}</section></div>
-    <footer><span>Saved on this device</span><button class="text-button" data-action="sources">Help & credits</button></footer></main>
-    <dialog id="maia-dialog" aria-label="Maia predictions"><h2>Maia predictions</h2><p>Download about ${Math.round((MAIA_MODEL_BYTES+MAIA_RUNTIME_BYTES)/1_000_000)} MB to predict human moves on this device.</p><p>Maia estimates move popularity, not move quality. Early openings are outside its training range.</p><div class="dialog-actions"><button data-action="close-dialog">Cancel</button><button class="primary" data-action="load-maia">Load Maia</button></div></dialog><dialog id="settings-dialog" aria-label="Settings">${settingsMarkup()}</dialog><dialog id="promotion-dialog"><div class="eyebrow">CHOOSE A PIECE</div><h2>Promote your pawn</h2><div id="promotion-options"></div><button data-action="close-dialog">Cancel</button></dialog><dialog id="sources-dialog"><div class="eyebrow">TRANSPARENT BY DESIGN</div><h2>Help & credits</h2><p>Build a repertoire from your games, review the first mistake and best reply, then practice the resulting cards. Stockfish scores are from the side to move and depend on search depth.</p><p><a href="./credits.html" target="_blank" rel="noopener">Open-source licenses and engine source ↗</a></p><p>Use your own games, public game databases, or PGN material you have permission to use. No textbook content is bundled.</p><div class="source-links"><a href="https://lichess.org/study" target="_blank" rel="noopener">Lichess studies ↗</a><a href="https://www.pgnmentor.com/files.html" target="_blank" rel="noopener">PGN Mentor game collections ↗</a><a href="https://database.lichess.org/" target="_blank" rel="noopener">Lichess open database ↗</a><a href="https://maiachess.com/" target="_blank" rel="noopener">About Maia Chess ↗</a></div><h3>Maia-2 and Stockfish</h3><p>Maia predicts human moves; Stockfish evaluates move quality and identifies repertoire mistakes.</p><p>User books retain actual mainline game results for WDL theory filtering. Unknown results and analysis variations contribute frequencies only; their playing strength is not inferred.</p><button data-action="close-dialog">Close</button></dialog>`;
-  renderBoard(); renderNotice(); bind();
+  <div class="shell">
+    <aside class="rail">
+      <a class="brand" href="./" aria-label="Repertoire Forge home">${logo()}<span>Repertoire<br><b>Forge</b></span></a>
+      <nav class="nav" aria-label="Sections">${VIEWS.map(([id, label]) => `<button type="button" data-view="${id}" class="${state.view === id ? 'active' : ''}" aria-current="${state.view === id ? 'page' : 'false'}">${icon(id)}<span>${label}</span>${badge[id] ? `<em class="count" aria-label="${badge[id]} ${id === 'train' ? 'due' : 'leaks'}">${badge[id] > 99 ? '99+' : badge[id]}</em>` : ''}</button>`).join('')}</nav>
+      <div class="rail-foot">
+        ${state.profile ? `<div class="who" title="${esc(state.profile.platform === 'lichess' ? 'Lichess' : 'Chess.com')}"><span class="avatar">${esc(state.profile.username[0].toUpperCase())}</span><span>${esc(state.profile.username)}</span></div>` : ''}
+        <button type="button" class="ghost-icon" data-action="settings" aria-label="Settings">${icon('gear')}</button>
+      </div>
+    </aside>
+    <main id="main" data-page="${state.view}">
+      ${state.busy ? taskBar() : ''}
+      <div id="notification" aria-live="polite"></div>
+      ${({ home: viewHome, repertoire: viewRepertoire, leaks: viewLeaks, train: viewTrain, games: viewGames })[state.view]()}
+    </main>
+  </div>
+  ${dialogs()}`;
+  renderNotice(); bind(); mountViewBoard();
 }
-function renderInsight() {
-  const key=positionKey(boardFen());const stored=state.graph.nodes[key];const data=state.inspection?.key===key?state.inspection:stored;
-  if (!data?.analysis && !data?.theory && !data?.maia) return '';
-  const a=data.analysis, t=data.theory;
-  const maia=data.maia?`<section><b>Maia-2 · ${esc(data.maiaRating||MAIA_RATING)} vs ${esc(data.maiaRating||MAIA_RATING)}</b><ol class="maia-results">${data.maia.slice(0,5).map(m=>`<li><b>${esc(uciSan(boardFen(),m.uci))}</b><span>${(100*m.probability).toFixed(1)}%</span></li>`).join('')}</ol>${data.maia.length?'':'<p>No legal moves.</p>'}</section>`:'';
-  return `${a?`<div class="evaluation"><strong>${a.mate!==undefined?`M${esc(a.mate)}`:(a.scoreCp/100).toFixed(2)}</strong><div>Stockfish · depth ${esc(a.depth)}<small>Best move ${esc(uciSan(boardFen(),a.bestMove))} · side to move</small></div></div>`:''}${t? t.userBook?`<p><b>User-supplied book</b> · ${esc(t.total)} observations</p><p class="fine-print">Move frequencies only. Only recorded game results, never occurrence counts, inform WDL theory skipping.</p>${t.moves.length?t.moves.map(m=>`<div class="theory-row"><b>${esc(m.san)}</b><span>${esc(m.count)} observations · ${Math.round(m.count/t.total*100)}%</span></div>`).join(''):'<p>No matching moves in your user-supplied book.</p>'}`:`<p><b>${esc(t.source||state.source)} opening database</b> · ${esc((t.white||0)+(t.draws||0)+(t.black||0))} games</p>${(t.moves||[]).slice(0,8).map(m=>`<div class="theory-row"><b>${esc(m.san||m.uci)}</b><span>${esc(m.white)} W / ${esc(m.draws)} D / ${esc(m.black)} L</span></div>`).join('')||'<p>No matching games: out of theory in this source.</p>'}`:''}${maia}`;
+function logo() {
+  return '<svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><path d="M5 23h22l-2 4H7z" fill="var(--ink)"/><path d="M9 21c0-6 3-9 7-12 1.5-1.2 2-3 2-5 3 2 5 5 5 9 0 4-2 6-3 8z" fill="var(--steel)"/><circle cx="16.5" cy="11.5" r="1.3" fill="var(--paper)"/><path d="M23 6l3-2M25 9l3-1" stroke="var(--ember)" stroke-width="1.8" stroke-linecap="round"/></svg>';
 }
-const timeControls = [['bullet','Bullet'],['blitz','Blitz'],['rapid','Rapid'],['classical','Standard / classical']];
-function archiveMarkup() {
-  const a=state.archive||{platform:'lichess',username:state.settings.username,history:'all',minMoves:0,timeControls:timeControls.map(([key])=>key),from:'',to:''};
-  return `<details class="import-online" ${state.archive?'open':''}><summary>Import by username</summary><form id="archive-form"><fieldset ${state.busy?'disabled':''}><div class="form-row"><label>Platform<select name="platform"><option value="lichess">Lichess</option><option value="chesscom" ${a.platform==='chesscom'?'selected':''}>Chess.com</option></select></label><label>Game history<select name="history">${[['all','All matching games'],['100','Latest 100 matches'],['500','Latest 500 matches']].map(([key,label])=>`<option value="${key}" ${a.history===key?'selected':''}>${label}</option>`).join('')}</select></label></div><label>Player username<input name="username" value="${esc(a.username)}" required autocomplete="off" maxlength="30"></label><label>Processing<select name="processing"><option value="browser">On this device</option><option value="cloud">Cloudflare Free backend</option></select></label><label>More than this many moves<input name="minMoves" type="number" min="0" max="1024" step="1" value="${esc(a.minMoves)}" required></label><fieldset class="speed-picker"><legend>Time controls</legend>${timeControls.map(([key,label])=>`<label><input type="checkbox" name="speed" value="${key}" ${a.timeControls.includes(key)?'checked':''}>${label}</label>`).join('')}</fieldset><div class="form-row"><label>From date (optional)<input name="from" type="date" value="${esc(a.from)}"></label><label>To date (optional)<input name="to" type="date" value="${esc(a.to)}"></label></div><button type="submit">Fetch &amp; import games</button></fieldset></form>${state.cloudJob?'<button data-action="resume-cloud">Resume cloud job</button><button data-action="delete-cloud">Delete cloud job</button>':''}<p class="fine-print">Cloud mode fetches and backsolves remotely in resumable batches. Free quotas still apply.</p></details>`;
+function taskBar() {
+  const p = state.progress;
+  const text = typeof p === 'string' ? p : p ? `${p.lines ?? 0} lines · ${p.analyzed ?? 0} analysed${p.reused ? ` · ${p.reused} remembered` : ''} · ${p.yourMistakes ?? 0} of your mistakes · ${p.opponentMistakes ?? 0} opponent slips` : 'Starting…';
+  const total = state.progress?.totalLines, done = state.progress?.lines;
+  return `<div class="taskbar" role="status"><span class="spinner" aria-hidden="true"></span><div><b>${esc(state.task || 'Working')}</b><span id="progress">${esc(text)}</span>${total ? `<i class="meter"><i style="width:${Math.min(100, (100 * done) / total).toFixed(1)}%"></i></i>` : ''}</div><button type="button" class="link danger" data-action="cancel">Cancel</button></div>`;
 }
-function renderBacksolve() {
-  return `<div class="section-heading"><h2>Games</h2></div><label class="sr-only" for="pgn">PGN notation</label><textarea id="pgn" placeholder="Paste PGN here" ${state.busy?'disabled':''}>${esc(state.draft)}</textarea><div class="import-actions"><button class="primary" data-action="import" ${state.busy?'disabled':''}>Import PGN</button><label class="button" for="pgn-file">Upload file<input id="pgn-file" type="file" accept=".pgn,.txt" class="sr-only" ${state.busy?'disabled':''}></label>${!state.graph.games?`<button class="text-button" data-action="sample" ${state.busy?'disabled':''}>Load sample</button>`:''}</div>${archiveMarkup()}<div class="divider"></div><div class="section-heading"><h2>Analysis</h2></div><div class="run-row"><button class="primary" data-action="backsolve" ${state.busy||!state.graph.games?'disabled':''}>${state.busy?'Working…':'Backsolve repertoire'} <span aria-hidden="true">→</span></button></div><div id="progress" class="progress-status">${esc(state.progress||(!state.graph.games?'Import games to begin.':''))}</div>${state.cards.length?'<button class="text-button" data-workspace="Memorize">Practice cards →</button>':''}`;
+function notify(message, error = false) { state.error = error ? message : ''; state.notice = error ? '' : message; renderNotice(); }
+function renderNotice() {
+  const el = $('#notification'); if (!el) return;
+  const error = [state.error, state.storageError].filter(Boolean).join(' ');
+  el.innerHTML = error ? `<div role="alert" class="toast error">${icon('info')}<span>${esc(error)}</span><button type="button" class="link" data-action="dismiss" aria-label="Dismiss">${icon('x')}</button></div>` : state.notice ? `<div role="status" class="toast">${icon('check')}<span>${esc(state.notice)}</span><button type="button" class="link" data-action="dismiss" aria-label="Dismiss">${icon('x')}</button></div>` : '';
+  el.querySelectorAll('[data-action="dismiss"]').forEach(b => { b.onclick = () => { state.error = ''; state.notice = ''; renderNotice(); }; });
 }
-function renderBrowse() {
-  const node=currentNode(),edges=visibleEdges();
-  const roots=[...new Set((state.graph.lines||[]).map(line=>line.root))];
-  return `<div class="section-heading"><h2>Repertoire branches</h2><span class="tag">${Object.keys(state.graph.nodes).length} POSITIONS</span></div>${roots.length>1?`<label>Starting position<select id="root-select">${roots.map(key=>`<option value="${esc(key)}" ${key===state.graph.root?'selected':''}>${esc(key)}</option>`).join('')}</select></label>`:''}<div class="position-breadcrumb">${state.path.length?'Ply '+state.path.length:'Starting position'} · ${esc(new Chess(node.fen).turn()==='w'?'White':'Black')} to move</div><div class="move-options">${edges.length?edges.map(e=>`<button data-to="${esc(e.to)}"><b>${esc(e.san)}</b><span>${e.manual?'manual':`${e.count} played`} →</span></button>`).join(''):'<p class="muted">End of this line. Play a legal move on the board to extend it.</p>'}</div><div class="section-heading tree-heading"><h3>Line explorer</h3><button class="text-button" data-action="root">Back to start</button></div><div class="line-tree">${renderTree(state.graph.root,new Set(),0,{count:0})}</div><details><summary>Position FEN</summary><code>${esc(node.fen)}</code></details><button class="danger text-button" data-action="reset" ${state.busy?'disabled':''}>Clear repertoire & cards</button>`;
+
+// ---------- Home ----------
+function viewHome() {
+  const games = (state.sourceGraph || state.graph).games;
+  if (!games) return `
+    <section class="hero">
+      <div class="hero-copy">
+        <h1>Your repertoire, forged from your own games.</h1>
+        <p class="lead">Bring in the games you actually play. Forge keeps the moves that worked, fixes the ones that didn't, and learns how to punish what your opponents keep getting wrong.</p>
+        ${connectForm()}
+        <p class="alt">Or <button type="button" class="link" data-view="games">paste a PGN</button> · <button type="button" class="link" data-action="sample">try sample games</button></p>
+      </div>
+      <ol class="steps" aria-label="How it works">
+        <li>${icon('download')}<b>Import</b><span>Lichess, Chess.com or PGN</span></li>
+        <li>${icon('search')}<b>Find leaks</b><span>Stockfish checks every move until the first mistake</span></li>
+        <li>${icon('train')}<b>Train</b><span>Spaced repetition on your positions</span></li>
+      </ol>
+    </section>`;
+  const q = queue(), cov = coverage(state.cards), top = state.mistakes.filter(m => m.by === 'you').slice(0, 3), slips = state.mistakes.filter(m => m.by === 'opponent');
+  const pending = estimatePositions();
+  const missed = slips.reduce((n, m) => n + m.missed, 0), punished = slips.reduce((n, m) => n + m.punished, 0);
+  return `
+    <header class="page-head">
+      <div><h1>${state.profile ? `${esc(state.profile.username)}’s repertoire` : 'Your repertoire'}</h1>
+      <p class="sub">${plural(games, 'game')}${state.profile?.lastSync ? ` · synced ${esc(ago(state.profile.lastSync))}` : ''}${you() ? ` · playing as <b>${esc(you())}</b>` : ''}</p></div>
+      ${state.profile ? `<button type="button" class="button" data-action="sync" ${state.busy ? 'disabled' : ''}>${icon('sync')}Sync new games</button>` : ''}
+    </header>
+    <div class="home-grid">
+      ${!state.cards.length || pending ? `<section class="card grow">
+        <div>${icon('flame', 'big')}</div>
+        <div><h2>${state.cards.length ? 'New games to forge' : 'Forge your repertoire'}</h2><p>${pending ? `About ${plural(pending, 'position')} to analyse${state.cards.length ? ' from your latest games' : ''}. You can keep using the app while it runs.` : 'Everything is analysed.'}</p></div>
+        <button type="button" class="button primary" data-action="grow" ${state.busy || !pending ? 'disabled' : ''}>${icon('bolt')}${state.cards.length ? 'Analyse new games' : 'Start'}</button></section>` : ''}
+      <section class="card train-cta ${q.length ? '' : 'calm'}">
+        <h2>${q.length ? `${q.length} position${q.length === 1 ? '' : 's'} to train` : state.cards.length ? 'All caught up' : 'Training starts after analysis'}</h2>
+        <p>${q.length ? `${plural(q.filter(c => c.kind === 'fix').length, 'fix', 'fixes')} · ${plural(q.filter(c => c.kind === 'punish').length, 'punishment')} · ${plural(q.filter(c => c.kind === 'move' || !c.kind).length, 'line move')}` : state.cards.length ? `Next review ${esc(nextDue())}.` : 'Your mistakes become your first lessons.'}</p>
+        <div class="row"><button type="button" class="button primary" data-action="start-review" ${q.length ? '' : 'disabled'}>${icon('play')}Train now</button>${streak(state.reviewLog) ? `<span class="streak">${icon('flame')}${plural(streak(state.reviewLog), 'day')} in a row</span>` : ''}</div>
+      </section>
+      <section class="card sides">
+        <h2>Repertoire</h2>
+        ${['w', 'b'].map(side => `<button type="button" class="side" data-side-open="${side}"><img src="./pieces/${side}k.svg" alt=""><span><b>${side === 'w' ? 'White' : 'Black'}</b><small>${plural(cov[side].positions, 'position')} · ${plural(cov[side].fixes, 'fix', 'fixes')}</small></span>${icon('next')}</button>`).join('')}
+      </section>
+      <section class="card leaks-preview">
+        <header class="row-between"><h2>Biggest leaks</h2><button type="button" class="link" data-view="leaks">All leaks</button></header>
+        ${top.length ? `<ul class="leak-list compact">${top.map(leakRow).join('')}</ul>` : `<p class="muted">${state.cards.length ? 'No mistakes found within your analysis depth. Nice.' : 'Analyse your games to see where you lose points.'}</p>`}
+        ${slips.length ? `<p class="punish-summary">${icon('target')}Opponents slipped ${slips.reduce((n, m) => n + m.count, 0)} times: you punished ${punished}, missed ${missed}. <button type="button" class="link" data-leaks-tab="opponent">See them</button></p>` : ''}
+      </section>
+    </div>`;
 }
-function renderTree(key,seen,depth,budget,path=[]) {
-  if(depth>32 || budget.count>300) return '<span class="muted">…</span>';
-  const n=state.graph.nodes[key]; if(!n)return '';
-  const nextSeen=new Set(seen).add(key);
-  return `<ul>${visibleEdges(key,path).map(e=>{if(++budget.count>300)return ''; const repeated=nextSeen.has(e.to); const incoming=Object.values(state.graph.nodes).filter(n=>n.edges.some(x=>x.to===e.to)).length; return `<li><button class="tree-move ${currentKey()===e.to?'current':''}" data-jump="${esc(JSON.stringify([...path,e.to]))}"><span>${depth%2===0?`${Math.floor(depth/2)+1}.`:'…'} <b>${esc(e.san)}</b></span><small>${incoming>1||repeated?'↪ ':''}${e.manual?'edited':e.count}</small></button>${!repeated?renderTree(e.to,nextSeen,depth+1,budget,[...path,e.to]):''}</li>`;}).join('')}</ul>`;
+function connectForm(compact = false) {
+  const p = state.profile || { platform: 'lichess', username: '' };
+  return `<form class="connect ${compact ? 'compact' : ''}" id="connect-form">
+    <div class="platforms" role="radiogroup" aria-label="Platform">
+      <label><input type="radio" name="platform" value="lichess" ${p.platform !== 'chesscom' ? 'checked' : ''}><span>Lichess</span></label>
+      <label><input type="radio" name="platform" value="chesscom" ${p.platform === 'chesscom' ? 'checked' : ''}><span>Chess.com</span></label>
+    </div>
+    <div class="connect-row"><label class="sr-only" for="connect-user">Username</label><input id="connect-user" name="username" autocomplete="off" maxlength="30" placeholder="Your username" value="${esc(p.username || '')}" required ${state.busy ? 'disabled' : ''}>
+    <button type="submit" class="button primary" ${state.busy ? 'disabled' : ''}>${icon('download')}Import games</button></div>
+    <p class="fine">Public games only, no password. Latest 300 games by default; filters live under Games.</p>
+  </form>`;
 }
-function replyToDrill() {
-  const d=state.drill;
-  if(d && !d.outcome && d.turn!==d.side) {
-    const reply=chooseDrillReply(drillChoices(d));
-    if(reply)state.drill=advanceDrill(d,reply);
+function ago(t) {
+  const s = (Date.now() - t) / 1000;
+  return s < 90 ? 'just now' : s < 5400 ? `${Math.round(s / 60)} min ago` : s < 129600 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} days ago`;
+}
+function nextDue() {
+  const reviewed = state.cards.filter(c => c.repetitions || c.lapses || c.reviewed);
+  if (!reviewed.length) return 'tomorrow';
+  const t = Math.min(...reviewed.map(c => c.due)), d = (t - Date.now()) / 3600000;
+  return d < 1 ? 'within the hour' : d < 24 ? `in ${Math.round(d)} h` : `in ${Math.round(d / 24)} days`;
+}
+
+// ---------- Leaks ----------
+const contextCache = new Map();
+function context(key) {
+  if (!contextCache.has(key)) contextCache.set(key, contextOf(state.graph.lines || [], rootFen(), key));
+  return contextCache.get(key);
+}
+function leakRow(m) {
+  const ctx = context(m.key), mine = m.by === 'you';
+  const line = ctx ? moveText(ctx.sans, ctx.start) : '';
+  const pawns = (Math.min(m.loss, 9999) / 100).toFixed(1);
+  // Your mistakes: the position you faced, your move vs the better one.
+  // Their slips: the position you got, with the punishing reply.
+  let thumb;
+  if (mine) thumb = miniBoard(m.fen, { flipped: m.fen.split(' ')[1] === 'b', arrows: [{ from: m.uci.slice(0, 2), to: m.uci.slice(2, 4), kind: 'bad', weight: 0.6 }, { from: m.best.slice(0, 2), to: m.best.slice(2, 4), kind: 'good', weight: 0.9 }] });
+  else {
+    const after = new Chess(m.fen); after.move({ from: m.uci.slice(0, 2), to: m.uci.slice(2, 4), promotion: m.uci[4] });
+    thumb = miniBoard(after.fen(), { flipped: after.turn() === 'b', arrows: m.reply ? [{ from: m.reply.slice(0, 2), to: m.reply.slice(2, 4), kind: 'punish', weight: 0.9 }] : [] });
   }
+  return `<li class="leak ${mine ? '' : 'slip'}">
+    <button type="button" class="leak-board" data-open-key="${esc(mine ? m.key : childKey(m))}" aria-label="Open position">${thumb}</button>
+    <div class="leak-text">
+      <p class="line">${line ? esc(line) : 'Start position'}</p>
+      ${mine
+    ? `<p><span class="tag bad">${esc(m.san)}</span> played ${m.count}× · better <span class="tag good">${esc(m.bestSan)}</span></p>`
+    : `<p>They played <span class="tag bad">${esc(m.san)}</span> ${m.count}×${m.replySan ? ` · punish with <span class="tag gold">${esc(m.replySan)}</span>` : ''}</p><p class="fine">${m.punished ? `Punished ${m.punished}` : ''}${m.punished && m.missed ? ' · ' : ''}${m.missed ? `<span class="miss">missed ${m.missed}</span>` : ''}</p>`}
+    </div>
+    <div class="leak-side"><b class="loss">${mine ? '−' : '+'}${pawns}</b><small>pawns</small>${m.games[0] ? `<a href="${esc(m.games[0])}" target="_blank" rel="noopener" class="link">game</a>` : ''}<button type="button" class="link" data-practice="${esc(mine ? m.key : childKey(m))}">Practise</button></div>
+  </li>`;
 }
-function renderPlay() {
-  const d=state.drill;
-  const roots=[...new Set((state.graph.lines||[]).filter(l=>l.moves.length).map(l=>l.root||state.graph.root))];
-  const messages={exhausted:'Repertoire exhausted.',refutation:'You found the refutation.',refuted:'Your move was refuted.', 'off-book':'Move outside the repertoire.', 'missed-refutation':'You missed the recorded refutation.'};
-  const expected=d?.expected.map(uci=>uciSan(d.previousFen,uci)).join(', ');
-  return `<div class="section-heading"><h2>Repertoire drill</h2></div>${!roots.length?'<p class="muted">Import games to start a drill.</p>':`<label>Play as<select id="drill-side"><option value="w" ${state.drillSide==='w'?'selected':''}>White</option><option value="b" ${state.drillSide==='b'?'selected':''}>Black</option></select></label>${roots.length>1?`<label>Starting position<select id="drill-root">${roots.map((key,i)=>`<option value="${esc(key)}" ${key===(state.drillRoot||state.graph.root)?'selected':''}>${i+1}. ${esc(key)}</option>`).join('')}</select></label>`:''}<button class="primary" data-action="start-drill" ${state.busy?'disabled':''}>${d?'Restart drill':'Start drill'}</button><p id="drill-status" role="status">${d ? messages[d.outcome]||'Your move.' : 'Follow a line from your repertoire.'}${expected?` Expected: ${esc(expected)}.`:''}</p>${d?.moves.length?`<ol class="drill-moves" aria-label="Moves played">${d.moves.map(m=>`<li>${esc(m.san)}</li>`).join('')}</ol>`:''}`}`;
+function childKey(m) { const c = new Chess(m.fen); c.move({ from: m.uci.slice(0, 2), to: m.uci.slice(2, 4), promotion: m.uci[4] }); return positionKey(c.fen()); }
+function viewLeaks() {
+  const mine = state.mistakes.filter(m => m.by === 'you'), theirs = state.mistakes.filter(m => m.by === 'opponent');
+  const list = state.leaksTab === 'you' ? mine : theirs;
+  const lost = mine.reduce((n, m) => n + m.count * Math.min(m.loss, 1000), 0) / 100;
+  return `
+    <header class="page-head"><div><h1>Leaks</h1><p class="sub">${mine.length ? `${plural(mine.length, 'mistake')} cost you about ${plural(Math.max(1, Math.round(lost)), 'pawn')} across your games.` : 'Where your games turn: your first mistakes, and the ones your opponents make.'}</p></div></header>
+    <div class="tabs" role="tablist">
+      <button type="button" role="tab" data-leaks-tab="you" aria-selected="${state.leaksTab === 'you'}">Your mistakes <em>${mine.length}</em></button>
+      <button type="button" role="tab" data-leaks-tab="opponent" aria-selected="${state.leaksTab === 'opponent'}">Opponents’ slips <em>${theirs.length}</em></button>
+    </div>
+    ${list.length ? `<ul class="leak-list">${list.slice(0, 120).map(leakRow).join('')}</ul>${list.length > 120 ? `<p class="muted">Showing the 120 most costly.</p>` : ''}`
+    : `<div class="empty">${icon('leaks', 'big')}<h2>${state.cards.length ? 'Nothing here' : 'No analysis yet'}</h2><p>${state.cards.length ? (state.leaksTab === 'you' ? 'No mistakes above your threshold. Raise the depth or lower the threshold in Settings to dig deeper.' : 'No opponent mistakes found yet.') : 'Analyse your games and every first mistake shows up here, most costly first.'}</p>${state.cards.length ? '' : `<button type="button" class="button primary" data-view="home">Go to Home</button>`}</div>`}`;
 }
-function renderMemorize() {
-  const c=review(), due=dueCards().length;
-  return `<div class="section-heading"><h2>Daily practice</h2><span class="tag">${due} DUE</span></div><div class="review-stats"><div><b>${state.cards.length}</b><span>Total cards</span></div><div><b>${due}</b><span>Ready now</span></div><div><b>${esc(state.cards.reduce((n,c)=>n+(c.repetitions||0),0))}</b><span>Repetitions</span></div></div>${c?`<div class="practice-card"><div class="eyebrow">${new Chess(c.fen).turn()==='w'?'WHITE':'BLACK'} TO MOVE</div><h2>${state.revealed?'Answer':'Find the move'}</h2>${state.revealed?'':'<p class="muted">Play it on the board.</p>'}${state.revealed?`<div class="answer">${esc(c.san)} <small>${esc(c.uci)}</small></div><p class="fine-print">Source: ${esc(c.source)}. Rate your recall, not the position.</p><div class="grade-buttons">${['again','hard','good','easy'].map(g=>`<button data-grade="${g}">${g[0].toUpperCase()+g.slice(1)}</button>`).join('')}</div>`:'<button class="primary" data-action="reveal">Reveal answer <span>↗</span></button>'}</div>`:`<div class="empty-state"><span>♘</span><h3>${state.cards.length?'Practice complete.':'No cards yet.'}</h3><p>${state.cards.length?`Next review ${new Date(Math.min(...state.cards.map(c=>c.due))).toLocaleString()}.`:'Import games and backsolve a repertoire to generate real training positions.'}</p><button data-workspace="Backsolve">Return to Backsolve →</button></div>`}`;
+
+// ---------- Repertoire explorer ----------
+function viewRepertoire() {
+  const fen = currentFen(), turn = fen.split(' ')[1], card = cardFor(currentKey()), edges = continuations();
+  const ucis = pathUcis() || [], sans = []; { const c = new Chess(rootFen()); for (const u of ucis) sans.push(c.move({ from: u.slice(0, 2), to: u.slice(2, 4), promotion: u[4] }).san); }
+  const mine = turn === state.side;
+  const known = you();
+  const total = edges.reduce((n, e) => n + e.count, 0) || 1;
+  const mm = mistakeMap();
+  return `
+    <header class="page-head"><div><h1>Repertoire</h1><p class="sub">${known ? `Lines you played as ${state.side === 'w' ? 'White' : 'Black'}, cut at the first mistake.` : 'All imported lines, cut at the first mistake. Set your username in Settings to split by colour.'}</p></div>
+      <div class="segmented" role="radiogroup" aria-label="Colour">${['w', 'b'].map(s => `<button type="button" role="radio" aria-checked="${state.side === s}" data-side="${s}"><img src="./pieces/${s}k.svg" alt="">${s === 'w' ? 'White' : 'Black'}</button>`).join('')}</div></header>
+    <div class="studio">
+      <section class="board-col">
+        <div id="board" class="board"></div>
+        <div class="board-bar">
+          <div class="nav-buttons">${[['first', 'Start'], ['back', 'Back'], ['next', 'Forward'], ['last', 'End of line']].map(([a, l]) => `<button type="button" class="ghost-icon" data-action="${a}" aria-label="${l}">${icon(a)}</button>`).join('')}</div>
+          <span class="turn" data-testid="position-label">${turn === 'w' ? 'White' : 'Black'} to move</span>
+          <button type="button" class="ghost-icon" data-action="flip" aria-label="Flip board">${icon('flip')}</button>
+        </div>
+      </section>
+      <section class="panel">
+        <nav class="crumbs" aria-label="Moves so far"><button type="button" class="crumb" data-crumb="0">Start</button>${sans.map((s, i) => `<button type="button" class="crumb ${i === sans.length - 1 ? 'current' : ''}" data-crumb="${i + 1}">${esc(moveText([s], (() => { const c = new Chess(rootFen()); for (const u of ucis.slice(0, i)) c.move({ from: u.slice(0, 2), to: u.slice(2, 4), promotion: u[4] }); return c.fen(); })()))}</button>`).join('')}</nav>
+        ${card && mine ? yourMoveBlock(card) : ''}
+        <h2 class="panel-title">${mine ? 'In your games' : 'Opponents replied'}</h2>
+        ${edges.length ? `<ul class="replies">${edges.map(e => {
+    const m = mm.get(currentKey() + ':' + e.uci);
+    const tags = [e.refutation ? `<span class="tag good">${mine ? 'punishes' : 'refutes'}</span>` : '', m ? `<span class="tag bad">${m.by === 'you' ? 'your mistake' : 'mistake'} −${(Math.min(m.loss, 9999) / 100).toFixed(1)}</span>` : '', e.manual ? '<span class="tag">added</span>' : '', card?.uci === e.uci && mine ? `<span class="tag good">repertoire</span>` : ''].join('');
+    return `<li><button type="button" data-to="${esc(e.to)}"><b>${esc(e.san)}</b><span class="freq"><i style="width:${(100 * e.count / total).toFixed(0)}%"></i></span><small>${e.count}×</small>${tags}</button></li>`;
+  }).join('')}</ul>` : `<p class="muted">${state.cards.length ? 'End of this line.' : 'Nothing analysed yet.'} Play a move on the board to add your own.</p>`}
+        <details class="deeper" ${state.inspection ? 'open' : ''}>
+          <summary>${icon('search')}Look deeper</summary>
+          <div class="deeper-actions"><button type="button" class="button small" data-action="evaluate" ${state.busy ? 'disabled' : ''}>Stockfish</button><button type="button" class="button small" data-action="theory" ${state.busy ? 'disabled' : ''}>Opening database</button><button type="button" class="button small" data-action="maia" ${state.busy ? 'disabled' : ''}>Maia (human moves)</button><button type="button" class="button small" data-action="copy-fen">Copy FEN</button></div>
+          <div id="insight">${insightMarkup()}</div>
+        </details>
+      </section>
+    </div>`;
 }
-function renderExport() { return `<div class="section-heading"><h2>Downloads</h2></div><div class="export-list"><div><span class="file-icon">PGN</span><div><h3>Repertoire notation</h3><p>Legal lines and variations, ready for a chess study.</p></div><button data-action="export-pgn">Download PGN</button></div><div><span class="file-icon">ANKI</span><div><h3>Spaced-repetition deck</h3><p>${state.cards.length} positions with answers. Import into Anki.</p></div><button data-action="export-anki" ${!state.cards.length?'disabled':''}>Download Anki</button></div><div><span class="file-icon">CSV</span><div><h3>Training data</h3><p>Card positions, moves and analysis sources.</p></div><button data-action="export-csv" ${!state.cards.length?'disabled':''}>Download CSV</button></div><div><span class="file-icon">JSON</span><div><h3>Full workspace backup</h3><p>Graph, book, settings and your review history.</p></div><button data-action="backup">Download JSON backup</button></div></div><div class="restore-box"><h3>Restore a workspace</h3><p class="muted">Replace this device’s repertoire with a saved JSON backup. You’ll be asked to confirm.</p><label class="button" for="restore-file">Choose backup<input id="restore-file" type="file" accept=".json" hidden ${state.busy?'disabled':''}></label></div>`; }
-function settingsMarkup() {
-  const fields=[['mistakeCp','Mistake threshold (centipawns)',1,500,1],['depth','Stockfish depth (ply)',4,20,1],['maxPly','Maximum analysis ply',2,160,1],['theoryPlies','Theory look-up ply',0,40,1],['minTheoryGames','Minimum theory games',1,1000000,1],['maxTheoryDrop','Maximum expected-score drop',0,0.5,0.01]];
-  return `<form id="settings-form"><div class="eyebrow">TUNE YOUR WORKSPACE</div><h2>Settings</h2><label for="theory-source">Opening reference</label><select id="theory-source" ${state.busy?'disabled':''}><option value="masters" ${state.source==='masters'?'selected':''}>Lichess Masters · WDL statistics</option><option value="lichess" ${state.source==='lichess'?'selected':''}>Lichess players · WDL statistics</option><option value="book" ${state.source==='book'?'selected':''}>User-supplied PGN · recorded results</option><option value="none" ${state.source==='none'?'selected':''}>No theory skip · engine only</option></select><div class="book-import"><label class="text-button" for="book-file">+ Import your own book PGN<input type="file" id="book-file" accept=".pgn,.txt" class="sr-only" ${state.busy?'disabled':''}></label><span class="fine-print">${state.book?`${state.book.games} book games saved`:'No user book loaded'}</span></div><label>Cloud backend URL<input name="cloudUrl" type="url" value="${esc(state.settings.cloudUrl||DEFAULT_CLOUD_URL)}"></label><label>Maia Elo<select name="maiaRating">${Array.from({length:11},(_,i)=>1000+i*100).map(elo=>`<option value="${elo}" ${elo===(state.settings.maiaRating||MAIA_RATING)?'selected':''}>${elo===1000?'Below 1100':elo===2000?'2000+ (strongest supported)':elo}</option>`).join('')}</select></label><p class="fine-print">Maia’s top bucket is 2000+, not a dedicated grandmaster model.</p><details class="advanced-settings" open><summary>Analysis & practice</summary><div class="settings-grid">${fields.map(([k,label,min,max,step])=>`<label>${label}<input name="${k}" type="number" min="${min}" max="${max}" step="${step}" value="${esc(state.settings[k])}" required></label>`).join('')}</div><label>Train side<select name="trainSide">${['both','white','black'].map(s=>`<option ${state.settings.trainSide===s?'selected':''}>${s}</option>`).join('')}</select></label><label>Training username<input name="username" maxlength="40" value="${esc(state.settings.username)}" placeholder="Optional · only train this player’s side"></label></details><div class="dialog-actions"><button type="button" data-action="close-dialog">Cancel</button><button class="primary" type="submit" ${state.busy?'disabled':''}>Save settings</button></div></form>`;
+function yourMoveBlock(card) {
+  const kind = card.kind || 'move';
+  return `<div class="your-move kind-${kind}">
+    <span class="label">${kind === 'fix' ? 'Fix' : kind === 'punish' ? 'Punish' : 'Your move'}</span>
+    <b class="san">${esc(card.san)}</b>
+    <p>${kind === 'fix' ? `You played <span class="tag bad">${esc(card.playedSan || '?')}</span>${card.loss ? `, losing ${(card.loss / 100).toFixed(1)}` : ''}. Stockfish’s choice replaces it.` : kind === 'punish' ? 'Your opponent just erred. This is the move that makes them pay.' : `${card.source === 'theory' ? 'Book move' : 'Your own move'}${card.seen ? `, played in ${card.seen} game${card.seen === 1 ? '' : 's'}` : ''}.`}</p>
+  </div>`;
 }
-function renderBoard() {
-  const chess=new Chess(boardFen()); const flipped=boardFlipped(state.workspace,review()?chess.turn():null,state.flipped,state.drill?.side||state.drillSide); const ranks=flipped?[1,2,3,4,5,6,7,8]:[8,7,6,5,4,3,2,1]; const files=flipped?'hgfedcba':'abcdefgh';
-  const legal=state.selected?chess.moves({square:state.selected,verbose:true}):[];
-  $('#board').innerHTML=ranks.map((rank,ri)=>[...files].map((file,fi)=>{ const sq=file+rank,p=chess.get(sq),target=legal.some(m=>m.to===sq); return `<button class="square ${(rank+file.charCodeAt(0))%2===0?'dark':'light'} ${state.selected===sq?'selected':''} ${target?'legal':''} ${p?'piece-'+p.color:''}" data-square="${sq}" aria-label="${sq} ${p?`${p.color==='w'?'white':'black'} ${pieceNames[p.type]}`:'empty'}">${fi===0?`<span class="rank-label">${rank}</span>`:''}<span class="piece">${p?glyphs[p.color+p.type]:''}</span>${ri===7?`<span class="file-label">${file}</span>`:''}${target?'<span class="move-dot"></span>':''}</button>`; }).join('')).join('');
-  $('#position-label').textContent=`${chess.turn()==='w'?'White':'Black'} to move${chess.isCheck()?' · check':''}`;
-  $('#board').querySelectorAll('[data-square]').forEach(b=>b.onclick=()=>onSquare(b.dataset.square));
-}
-function uciSan(fen,uci) { try { const c=new Chess(fen); return c.move({from:uci.slice(0,2),to:uci.slice(2,4),promotion:uci[4]})?.san||uci; } catch { return uci; } }
-function navigate(key) { if(!state.graph.nodes[key])return; state.path.push(key); state.selected=null; state.inspection=null; render(); }
-async function onSquare(square) {
-  if(state.busy || (state.workspace==='Play' && (!state.drill || state.drill.outcome || state.drill.turn!==state.drill.side)) || (state.workspace==='Memorize' && (!review() || state.revealed)))return;
-  const c=new Chess(boardFen()); const moves=state.selected?c.moves({square:state.selected,verbose:true}).filter(m=>m.to===square):[];
-  if(moves.length) {
-    if(moves.some(m=>m.promotion)) { $('#promotion-options').innerHTML=moves.map(m=>`<button data-promotion="${m.promotion}">${glyphs[c.turn()+m.promotion]} ${pieceNames[m.promotion]}</button>`).join(''); $('#promotion-options').querySelectorAll('button').forEach(b=>b.onclick=()=>{ $('#promotion-dialog').close(); playMove(state.selected+square+b.dataset.promotion); }); $('#promotion-dialog').showModal(); }
-    else await playMove(state.selected+square);
-    return;
+function insightMarkup() {
+  const key = currentKey(), data = state.inspection?.key === key ? state.inspection : null;
+  if (!data) return '<p class="fine">Stockfish, the Lichess opening explorer and Maia run on demand.</p>';
+  const fen = currentFen(), out = [];
+  const a = data.analysis;
+  if (a) out.push(`<div class="eval"><strong>${a.mate !== undefined ? `#${esc(a.mate)}` : esc(((a.scoreCp ?? 0) / 100).toFixed(2))}</strong><span>Stockfish depth ${esc(a.depth)} · best <b>${esc(sanOf(fen, a.bestMove || ''))}</b><small>for the side to move</small></span></div>`);
+  const t = data.theory;
+  if (t) {
+    if (t.userBook) out.push(`<p><b>Your book</b> · ${esc(t.total)} observations</p>${t.moves.map(m => `<div class="theory-row"><b>${esc(m.san)}</b><span>${esc(m.count)}×</span></div>`).join('') || '<p class="muted">Not in your book.</p>'}`);
+    else {
+      const total = (t.white || 0) + (t.draws || 0) + (t.black || 0);
+      out.push(`<p><b>${esc(t.source === 'masters' ? 'Masters' : t.source === 'lichess' ? 'Lichess 2200+' : t.source)}</b> · ${esc(total.toLocaleString())} games</p>${(t.moves || []).slice(0, 8).map(m => { const n = m.white + m.draws + m.black || 1; return `<div class="theory-row"><b>${esc(m.san || m.uci)}</b><span class="wdl" title="${esc(m.white)} white / ${esc(m.draws)} draws / ${esc(m.black)} black"><i class="w" style="width:${(100 * m.white / n).toFixed(0)}%"></i><i class="d" style="width:${(100 * m.draws / n).toFixed(0)}%"></i><i class="b" style="width:${(100 * m.black / n).toFixed(0)}%"></i></span><small>${esc(n.toLocaleString())}</small></div>`; }).join('') || '<p class="muted">No games: out of theory in this database.</p>'}`);
+    }
   }
-  const p=c.get(square);state.selected=p?.color===c.turn()?square:null; renderBoard();
+  if (data.maia) out.push(`<p><b>Maia-2 · ${esc(data.maiaRating || MAIA_RATING)}</b> predicts</p>${data.maia.slice(0, 5).map(m => `<div class="theory-row"><b>${esc(sanOf(fen, m.uci))}</b><span>${(100 * m.probability).toFixed(1)}%</span></div>`).join('')}`);
+  return out.join('');
 }
-function preserveManualPath(graph,key,uci) {
-  const source=structuredClone(state.sourceGraph||graph);
-  const root=graph.root;let previous=root;const moves=[];
-  for(const target of state.path){const edge=graph.nodes[previous].edges.find(e=>e.to===target);if(!edge)throw new Error('Invalid active path');moves.push(edge.uci);previous=target;}
-  moves.push(uci);
-  const chess=new Chess(graph.nodes[root].fen);
-  for(const token of moves){const from=positionKey(chess.fen());if(!source.nodes[from])source.nodes[from]={key:from,fen:chess.fen(),visits:0,edges:[]};const m=chess.move({from:token.slice(0,2),to:token.slice(2,4),promotion:token[4]});const to=positionKey(chess.fen());if(!source.nodes[to])source.nodes[to]={key:to,fen:chess.fen(),visits:0,edges:[]};if(!source.nodes[from].edges.some(e=>e.uci===token))source.nodes[from].edges.push({uci:token,san:m.san,to,count:0,manual:true});}
-  source.lines||=[];source.lines.push({root,fen:graph.nodes[root].fen,moves,white:'',black:'',manual:true});return source;
+
+// ---------- Train ----------
+function currentReview() { return state.cards.find(c => c.id === state.reviewId) || queue()[0] || null; }
+function viewTrain() {
+  return `
+    <header class="page-head"><div><h1>Train</h1><p class="sub">${state.trainMode === 'review' ? 'Find your repertoire move. Mistakes and punishments come first.' : 'Play your lines against the replies you actually face.'}</p></div>
+      <div class="segmented" role="radiogroup" aria-label="Training mode"><button type="button" role="radio" aria-checked="${state.trainMode === 'review'}" data-train="review">Review</button><button type="button" role="radio" aria-checked="${state.trainMode === 'drill'}" data-train="drill">Play lines</button></div></header>
+    ${state.trainMode === 'review' ? reviewMarkup() : drillMarkup()}`;
 }
-async function playMove(uci) { try { if(state.workspace==='Play'){state.drill=advanceDrill(state.drill,uci);state.selected=null;replyToDrill();render();return;} if(state.workspace==='Memorize'){const card=review();if(!card||state.revealed)return;state.reviewId=card.id;state.revealed=true;state.selected=null;render();notify(uci===card.uci?'Correct. '+card.san+' is the repertoire move.':'Not the repertoire move. The answer is '+card.san+'.');return;} const key=currentKey();state.graph=addMove(state.graph,key,uci);state.sourceGraph=preserveManualPath(state.graph,key,uci);const edge=state.graph.nodes[key].edges.find(e=>e.uci===uci);navigate(edge.to);await save(); } catch(e){notify(e.message,true);} }
-async function importText(text,isBook=false) { if(state.busy)return; try { if(isBook&&state.book&&!confirm('Replace your existing reference book?'))return; const result=importPgn(text,isBook?undefined:(state.sourceGraph||state.graph)); if(result.games<=(isBook?0:state.graph.games))throw new Error(`No valid new games found. ${result.warnings?.at(-1)||'Check the PGN notation.'}`); if(isBook)state.book=result; else { state.sourceGraph=result;state.graph=result;state.path=[];state.inspection=null; } state.selected=null;render();await save();notify(`${isBook?'Book':'PGN'} imported. ${result.warnings?.length?result.warnings.join(' '):'Saved on this device.'}`); } catch(e){notify(`Import failed: ${e.message}`,true);} }
-function progressText(p) { if(typeof p==='string')return p;if(!p)return 'Analyzing…';return Object.entries(p).filter(([,v])=>typeof v!=='object').map(([k,v])=>`${k}: ${v}`).join(' · ')||'Analyzing…'; }
-function updateProgress(p) { state.progress=progressText(p); const el=$('#progress');if(el)el.textContent=state.progress; }
-async function task(fn) {
-  if(state.busy)return;state.busy=true;state.controller=new AbortController();state.progress='Starting…';state.error='';render();
+function reviewMarkup() {
+  const c = currentReview(), q = queue();
+  if (!c) return `<div class="empty">${icon('check', 'big')}<h2>${state.cards.length ? 'All caught up' : 'No positions yet'}</h2><p>${state.cards.length ? `Next review ${esc(nextDue())}. ${state.session.done ? `Today: ${state.session.right}/${state.session.done} right.` : ''}` : 'Analyse your games first: each first mistake becomes a position to train.'}</p>${state.cards.length ? '<button type="button" class="button" data-train="drill">Play your lines instead</button>' : '<button type="button" class="button primary" data-view="home">Go to Home</button>'}</div>`;
+  const turn = c.fen.split(' ')[1], kind = c.kind || 'move', a = state.answer;
+  const ctx = context(c.id), line = ctx ? moveText(ctx.sans, ctx.start) : '';
+  const preview = a ? intervalPreview(c) : null;
+  return `
+    <div class="studio train">
+      <section class="board-col"><div id="board" class="board"></div>
+        <div class="progress-line"><span>${state.session.done} done · ${q.length} left</span><i class="meter"><i style="width:${(100 * state.session.done / Math.max(1, state.session.done + q.length)).toFixed(0)}%"></i></i></div></section>
+      <section class="panel">
+        <div class="prompt kind-${kind}">
+          <span class="label">${kind === 'fix' ? 'Fix a leak' : kind === 'punish' ? 'Punish it' : 'Your line'}</span>
+          <h2>${a ? (a.revealed ? 'Answer' : a.correct ? 'Correct' : 'Not quite') : `${turn === 'w' ? 'White' : 'Black'} to move`}</h2>
+          <p class="line">${line ? esc(line) : 'Starting position'}</p>
+          ${!a ? `<p>${kind === 'fix' ? `You used to play <span class="tag bad">${esc(c.playedSan || '?')}</span> here.` : kind === 'punish' ? 'Your opponent just made a mistake.' : c.seen ? `You reached this in ${c.seen} game${c.seen === 1 ? '' : 's'}.` : ''} Play your move on the board.</p><button type="button" class="link" data-action="reveal">Show answer</button>`
+    : `<div class="answer-line">${a.correct ? icon('check', 'ok') : a.revealed ? icon('eye', 'ok') : icon('x', 'no')}<span>${a.correct || a.revealed ? '' : `You played <b>${esc(a.san)}</b>. `}The move is <b class="san">${esc(c.san)}</b>.</span></div>
+          <p class="fine">${c.source === 'theory' ? 'Book move you play.' : c.source === 'your games' ? 'Your own move from your games.' : `Stockfish’s move${c.loss ? `; ${esc(c.playedSan)} lost ${(c.loss / 100).toFixed(1)} pawns` : ''}.`}</p>
+          <div class="grades" role="group" aria-label="How well did you know it?">${['again', 'hard', 'good', 'easy'].map((g, i) => `<button type="button" data-grade="${g}" class="grade-${g}"><b>${g[0].toUpperCase() + g.slice(1)}</b><small>${esc(preview[g])}</small><kbd>${i + 1}</kbd></button>`).join('')}</div>`}
+        </div>
+      </section>
+    </div>`;
+}
+function drillMarkup() {
+  const d = state.drill, has = (state.graph.lines || []).some(l => l.moves.length);
+  if (!has) return `<div class="empty">${icon('play', 'big')}<h2>No lines yet</h2><p>Import and analyse games to play through your repertoire.</p></div>`;
+  const messages = { exhausted: ['End of your line', 'You know this branch to the end.'], refutation: ['Punished', 'You found the refutation.'], refuted: ['Refuted', 'That move was a mistake in your games, and here is how it gets punished.'], 'off-book': ['Out of your repertoire', 'That is not a move from your games.'], 'missed-refutation': ['Missed punishment', 'Your opponent erred and the punishing move was available.'] };
+  const msg = d?.outcome ? messages[d.outcome] : null;
+  const expected = d?.expected?.map(uci => sanOf(d.previousFen, uci)).join(', ');
+  return `
+    <div class="studio train">
+      <section class="board-col"><div id="board" class="board"></div></section>
+      <section class="panel">
+        <div class="segmented" role="radiogroup" aria-label="Play as">${['w', 'b'].map(s => `<button type="button" role="radio" aria-checked="${state.drillSide === s}" data-drill-side="${s}"><img src="./pieces/${s}k.svg" alt="">${s === 'w' ? 'White' : 'Black'}</button>`).join('')}</div>
+        <div class="prompt" id="drill-status" role="status">
+          <h2>${d ? (msg ? esc(msg[0]) : 'Your move') : 'Ready'}</h2>
+          <p>${d ? (msg ? esc(msg[1]) : 'Opponents reply as often as they did in your games.') : 'Play your repertoire against the replies you meet most.'}${expected ? ` Expected: <b>${esc(expected)}</b>.` : ''}</p>
+          ${d?.moves.length ? `<p class="line">${esc(moveText(d.moves.map(m => m.san), rootFen()))}</p>` : ''}
+          <button type="button" class="button primary" data-action="start-drill">${icon('play')}${d ? 'Play again' : 'Start'}</button>
+        </div>
+      </section>
+    </div>`;
+}
+
+// ---------- Games ----------
+function viewGames() {
+  const source = state.sourceGraph || state.graph;
+  const games = [], byGame = new Map((state.graph.lines || []).filter(l => l.game !== undefined).map(l => [l.game, l]));
+  for (const line of source.lines || []) if (line.game !== undefined && !games.some(g => g.game === line.game)) games.push(line);
+  const recent = games.slice(-60).reverse();
+  const a = state.archive || { history: '300', minMoves: 0, timeControls: ['bullet', 'blitz', 'rapid', 'classical'], from: '', to: '' };
+  const speeds = [['bullet', 'Bullet'], ['blitz', 'Blitz'], ['rapid', 'Rapid'], ['classical', 'Classical']];
+  return `
+    <header class="page-head"><div><h1>Games</h1><p class="sub">${source.games} imported${state.profile ? ` · ${esc(state.profile.platform === 'lichess' ? 'Lichess' : 'Chess.com')} ${esc(state.profile.username)}` : ''}</p></div></header>
+    <div class="games-grid">
+      <section class="card">
+        <h2>From Lichess or Chess.com</h2>
+        ${connectForm(true)}
+        <details class="options" id="archive-options"><summary>Filters and large archives</summary>
+          <form id="archive-form" class="form-grid">
+            <label>How many<select name="history">${[['100', 'Latest 100'], ['300', 'Latest 300'], ['1000', 'Latest 1,000'], ['all', 'Everything']].map(([k, l]) => `<option value="${k}" ${a.history === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+            <label>Longer than (moves)<input name="minMoves" type="number" min="0" max="1024" value="${esc(a.minMoves)}"></label>
+            <fieldset class="speeds"><legend>Time controls</legend>${speeds.map(([k, l]) => `<label class="check"><input type="checkbox" name="speed" value="${k}" ${a.timeControls.includes(k) ? 'checked' : ''}>${l}</label>`).join('')}</fieldset>
+            <label>From<input name="from" type="date" value="${esc(a.from)}"></label><label>To<input name="to" type="date" value="${esc(a.to)}"></label>
+            <label class="wide">Processing<select name="processing"><option value="browser">On this device</option><option value="cloud">Cloudflare backend (Lichess, resumable)</option></select></label>
+          </form>
+          ${state.cloudJob ? '<div class="row"><button type="button" class="button small" data-action="resume-cloud">Resume cloud job</button><button type="button" class="button small" data-action="delete-cloud">Delete cloud job</button></div>' : ''}
+          <p class="fine">Dates are UTC. Chess.com Daily games are skipped. Very large archives can exceed browser limits: the import stops without losing earlier games. For huge archives see the native tool in PROCESSING.md.</p>
+        </details>
+      </section>
+      <section class="card">
+        <h2>Paste or upload PGN</h2>
+        <label class="sr-only" for="pgn">PGN</label>
+        <textarea id="pgn" placeholder="[Event &quot;…&quot;]&#10;1. e4 e5 2. Nf3 …" ${state.busy ? 'disabled' : ''}>${esc(state.draft)}</textarea>
+        <div class="row"><button type="button" class="button primary" data-action="import" ${state.busy ? 'disabled' : ''}>Add games</button><label class="button" for="pgn-file">${icon('upload')}Upload file<input id="pgn-file" type="file" accept=".pgn,.txt" class="sr-only" ${state.busy ? 'disabled' : ''}></label>${!source.games ? '<button type="button" class="link" data-action="sample">Sample games</button>' : ''}</div>
+      </section>
+    </div>
+    <section class="card">
+      <header class="row-between"><h2>Imported games</h2>${source.games ? `<button type="button" class="button primary small" data-action="grow" ${state.busy ? 'disabled' : ''}>${icon('bolt')}Analyse</button>` : ''}</header>
+      ${recent.length ? `<ul class="game-list">${recent.map(g => {
+    const pruned = byGame.get(g.game);
+    const me = you().toLowerCase(), color = g.white?.toLowerCase() === me ? 'w' : g.black?.toLowerCase() === me ? 'b' : null;
+    const outcome = g.result === '1/2-1/2' ? 'draw' : !color || g.result === '*' ? '' : (g.result === '1-0') === (color === 'w') ? 'win' : 'loss';
+    const leak = pruned?.mistakePly !== undefined ? `<span class="tag ${pruned.mistakeBy === 'you' ? 'bad' : 'good'}">${pruned.mistakeBy === 'you' ? 'your slip' : 'their slip'} move ${Math.floor(pruned.mistakePly / 2) + 1}</span>` : '';
+    return `<li><span class="result ${outcome}">${outcome ? outcome[0].toUpperCase() : esc(g.result || '*')}</span><span class="players">${color ? `<img src="./pieces/${color}k.svg" alt="${color === 'w' ? 'White' : 'Black'}">` : ''}<b>${esc(g.white || '?')}</b> – <b>${esc(g.black || '?')}</b></span>${leak}${g.gameId ? `<a href="${esc(g.gameId)}" target="_blank" rel="noopener" class="link">open</a>` : ''}</li>`;
+  }).join('')}</ul>` : '<p class="muted">No games yet.</p>'}
+      ${source.warnings?.length ? `<details class="options"><summary>${source.warnings.length} skipped game${source.warnings.length === 1 ? '' : 's'}</summary><ul class="fine">${source.warnings.slice(-30).map(w => `<li>${esc(w)}</li>`).join('')}</ul></details>` : ''}
+    </section>`;
+}
+
+// ---------- dialogs ----------
+function dialogs() {
+  const s = state.settings;
+  const num = (k, label, min, max, step, hint = '') => `<label>${label}<input name="${k}" type="number" min="${min}" max="${max}" step="${step}" value="${esc(s[k])}" required>${hint ? `<small>${hint}</small>` : ''}</label>`;
+  return `
+  <dialog id="settings-dialog" class="sheet" aria-label="Settings"><form id="settings-form" method="dialog">
+    <header><h2>Settings</h2><button type="button" class="ghost-icon" data-action="close-dialog" aria-label="Close">${icon('x')}</button></header>
+    <div class="sheet-body">
+      <section><h3>You</h3>
+        <label>Your username<input name="username" maxlength="40" value="${esc(s.username)}" placeholder="Name as it appears in your PGNs"><small>Only your moves become repertoire; the other side’s moves become replies to prepare for.</small></label>
+        <label>Train<select name="trainSide">${[['both', 'Both colours'], ['white', 'White only'], ['black', 'Black only']].map(([k, l]) => `<option value="${k}" ${s.trainSide === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+        ${num('newPerDay', 'New positions per day', 0, 500, 1)}
+      </section>
+      <section><h3>Analysis</h3>
+        ${num('depth', 'Stockfish depth', 4, 20, 1, 'Higher is slower and more accurate.')}
+        ${num('mistakeCp', 'Mistake threshold (centipawns)', 1, 500, 1, '100 centipawns = 1 pawn. Moves that lose more than this count as mistakes.')}
+        <label>Opening reference<select id="theory-source" name="source">${[['masters', 'Lichess Masters'], ['lichess', 'Lichess 2200+ players'], ['book', 'Your own book PGN'], ['none', 'None (engine only)']].map(([k, l]) => `<option value="${k}" ${state.source === k ? 'selected' : ''}>${l}</option>`).join('')}</select><small>Well-known theory moves are accepted without engine checks.</small></label>
+        <label class="file-line">${icon('book')}<span>${state.book ? `${state.book.games} book games loaded` : 'Import a book PGN'}</span><input type="file" id="book-file" accept=".pgn,.txt" class="sr-only"></label>
+        <details><summary>More analysis options</summary><div class="form-grid">
+          ${num('maxPly', 'Max ply analysed', 2, 160, 1)}${num('theoryPlies', 'Theory look-up ply', 0, 40, 1)}${num('minTheoryGames', 'Min theory games', 1, 1000000, 1)}${num('maxTheoryDrop', 'Max expected-score drop', 0, 0.5, 0.01)}
+        </div>
+        <label>Maia rating<select name="maiaRating">${Array.from({ length: 11 }, (_, i) => 1000 + i * 100).map(elo => `<option value="${elo}" ${elo === (s.maiaRating || MAIA_RATING) ? 'selected' : ''}>${elo === 1000 ? 'Below 1100' : elo === 2000 ? '2000+' : elo}</option>`).join('')}</select></label>
+        <label>Cloud backend<input name="cloudUrl" type="url" value="${esc(s.cloudUrl || DEFAULT_CLOUD_URL)}"></label></details>
+      </section>
+      <section><h3>Appearance</h3>
+        <div class="segmented" role="radiogroup" aria-label="Theme">${['auto', 'light', 'dark'].map(t => `<label><input type="radio" name="theme" value="${t}" ${s.theme === t ? 'checked' : ''}><span>${t[0].toUpperCase() + t.slice(1)}</span></label>`).join('')}</div>
+      </section>
+      <section><h3>Your data</h3>
+        <p class="fine">Everything stays in this browser. Back up regularly: clearing site data deletes it.</p>
+        <div class="data-buttons">
+          <button type="button" class="button small" data-action="backup">${icon('download')}Backup (JSON)</button>
+          <label class="button small" for="restore-file">${icon('upload')}Restore<input id="restore-file" type="file" accept=".json" class="sr-only"></label>
+          <button type="button" class="button small" data-action="export-pgn">PGN</button>
+          <button type="button" class="button small" data-action="export-anki" ${state.cards.length ? '' : 'disabled'}>Anki deck</button>
+          <button type="button" class="button small" data-action="export-csv" ${state.cards.length ? '' : 'disabled'}>CSV</button>
+        </div>
+        <button type="button" class="link danger" data-action="reset">Delete games, repertoire and progress</button>
+      </section>
+      <p class="fine"><a href="./credits.html" target="_blank" rel="noopener">Credits and licences</a> · Stockfish 17.1 runs on this device. Engine scores depend on depth; theory statistics are not proofs.</p>
+    </div>
+    <footer><button type="button" class="button" data-action="close-dialog">Cancel</button><button type="submit" class="button primary">Save</button></footer>
+  </form></dialog>
+  <dialog id="maia-dialog" class="mini" aria-label="Maia predictions"><h2>Load Maia?</h2><p>About ${Math.round((MAIA_MODEL_BYTES + MAIA_RUNTIME_BYTES) / 1_000_000)} MB, downloaded once, then it predicts human moves on this device. Popularity, not quality.</p><div class="row end"><button type="button" class="button" data-action="close-dialog">Cancel</button><button type="button" class="button primary" data-action="load-maia">Load Maia</button></div></dialog>`;
+}
+
+// ---------- board per view ----------
+function mountViewBoard() {
+  const el = $('#board');
+  if (!el) { board = null; return; }
+  let options;
+  if (state.view === 'repertoire') {
+    const fen = currentFen(), turn = fen.split(' ')[1], card = cardFor(currentKey()), arrows = [];
+    if (card && turn === state.side) {
+      arrows.push({ from: card.uci.slice(0, 2), to: card.uci.slice(2, 4), kind: card.kind === 'punish' ? 'punish' : 'good', weight: 1 });
+      if (card.played) arrows.push({ from: card.played.slice(0, 2), to: card.played.slice(2, 4), kind: 'bad', weight: 0.5 });
+    } else {
+      const edges = continuations(), max = Math.max(1, ...edges.map(e => e.count));
+      for (const e of edges.slice(0, 4)) arrows.push({ from: e.uci.slice(0, 2), to: e.uci.slice(2, 4), kind: 'reply', weight: 0.3 + 0.7 * e.count / max });
+    }
+    const ucis = pathUcis() || [], lastUci = ucis.at(-1);
+    options = { fen, flipped: state.side === 'b', interactive: !state.busy, arrows, last: lastUci ? { from: lastUci.slice(0, 2), to: lastUci.slice(2, 4) } : null, onMove: addOwnMove };
+  } else if (state.view === 'train' && state.trainMode === 'review') {
+    const c = currentReview(); if (!c) return;
+    const a = state.answer, arrows = [];
+    if (a) { arrows.push({ from: c.uci.slice(0, 2), to: c.uci.slice(2, 4), kind: 'good', weight: 1 }); if (!a.correct && a.uci) arrows.push({ from: a.uci.slice(0, 2), to: a.uci.slice(2, 4), kind: 'bad', weight: 0.5 }); }
+    options = { fen: c.fen, flipped: c.fen.split(' ')[1] === 'b', interactive: !a, arrows, onMove: answerReview };
+  } else if (state.view === 'train') {
+    const d = state.drill, fen = d?.fen || rootFen(), arrows = [];
+    if (d?.outcome && d.expected?.length) for (const u of d.expected) arrows.push({ from: u.slice(0, 2), to: u.slice(2, 4), kind: 'good', weight: 0.8 });
+    const last = d?.moves.at(-1)?.uci;
+    options = { fen, flipped: (d?.side || state.drillSide) === 'b', interactive: Boolean(d && !d.outcome && d.turn === d.side), arrows, last: last ? { from: last.slice(0, 2), to: last.slice(2, 4) } : null, onMove: drillMove };
+  }
+  board = options ? mountBoard(el, options) : null;
+}
+
+// ---------- actions ----------
+async function addOwnMove(uci) {
+  try {
+    const key = currentKey();
+    state.graph = addMove(state.graph, key, uci);
+    state.sourceGraph = preserveManualPath(state.graph, key, uci);
+    const edge = state.graph.nodes[key].edges.find(e => e.uci === uci);
+    state.path.push(edge.to); state.inspection = null;
+    await save(); render();
+    notify(`Added ${edge.san} to your repertoire. Analyse again to check it with Stockfish.`);
+  } catch (e) { notify(e.message, true); }
+}
+function preserveManualPath(graph, key, uci) {
+  const source = structuredClone(state.sourceGraph || graph), root = graph.root, moves = [...(pathUcis() || []), uci];
+  const chess = new Chess(graph.nodes[root].fen);
+  for (const token of moves) {
+    const from = positionKey(chess.fen());
+    source.nodes[from] ||= { key: from, fen: chess.fen(), visits: 0, edges: [] };
+    const m = chess.move({ from: token.slice(0, 2), to: token.slice(2, 4), promotion: token[4] }), to = positionKey(chess.fen());
+    source.nodes[to] ||= { key: to, fen: chess.fen(), visits: 0, edges: [] };
+    if (!source.nodes[from].edges.some(e => e.uci === token)) source.nodes[from].edges.push({ uci: token, san: m.san, to, count: 0, manual: true });
+  }
+  source.lines ||= []; source.lines.push({ root, fen: graph.nodes[root].fen, moves, white: state.side === 'w' ? you() : '', black: state.side === 'b' ? you() : '', manual: true });
+  return source;
+}
+async function answerReview(uci) {
+  const c = currentReview(); if (!c || state.answer) return;
+  state.reviewId = c.id;
+  state.answer = { uci, san: sanOf(c.fen, uci), correct: uci === c.uci };
+  render();
+  $('.prompt')?.scrollIntoView?.({ block: 'nearest', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+}
+async function grade(g) {
+  const c = currentReview(); if (!c || !state.answer) return;
+  const fresh = !c.repetitions && !c.lapses && !c.reviewed;
+  state.cards = state.cards.map(x => x.id === c.id ? { ...reviewCard(x, g), reviewed: true } : x);
+  state.reviewLog.push({ t: Date.now(), id: c.id, grade: g, correct: state.answer.correct, fresh });
+  state.session.done++; if (state.answer.correct) state.session.right++;
+  state.answer = null; state.reviewId = null;
+  await save(); render();
+}
+function drillMove(uci) {
+  try {
+    state.drill = advanceDrill(state.drill, uci);
+    render();
+    const d = state.drill;
+    if (!d.outcome && d.turn !== d.side) setTimeout(() => { const reply = chooseDrillReply(drillChoices(state.drill)); if (reply && state.drill === d) { state.drill = advanceDrill(d, reply); render(); } }, 380);
+  } catch (e) { notify(e.message, true); }
+}
+function startDrillSession() {
+  state.drill = startDrill(state.graph, state.drillSide, state.graph.root);
+  if (you()) state.drill.lines = linesForSide(state.drill.lines, state.drillSide, you());
+  if (!state.drill.lines.length) state.drill.outcome = 'exhausted';
+  render();
+  const d = state.drill;
+  if (!d.outcome && d.turn !== d.side) setTimeout(() => { const reply = chooseDrillReply(drillChoices(d)); if (reply && state.drill === d) { state.drill = advanceDrill(d, reply); render(); } }, 380);
+}
+
+async function importText(text, isBook = false) {
+  if (state.busy) return;
+  try {
+    if (isBook && state.book && !confirm('Replace your existing reference book?')) return;
+    const before = state.sourceGraph || state.graph;
+    const result = importPgn(text, isBook ? undefined : before, { deduplicate: !isBook });
+    if (result.games <= (isBook ? 0 : before.games)) throw new Error(`No valid new games found. ${result.warnings?.at(-1) || 'Check the PGN notation.'}`);
+    if (isBook) state.book = result;
+    let identity = '';
+    if (!isBook) { state.sourceGraph = result; state.graph = state.cards.length ? state.graph : result; identity = adoptIdentity(result); }
+    state.draft = isBook ? state.draft : '';
+    contextCache.clear();
+    await save(); render();
+    notify(isBook ? `Book loaded: ${plural(result.games, 'game')}.` : `Added ${plural(result.games - before.games, 'game')}.${result.warnings?.length ? ` ${result.warnings.length} skipped.` : ''}${identity} Analyse them to grow your repertoire.`);
+  } catch (e) { notify(`Import failed: ${e.message}`, true); }
+}
+function adoptIdentity(graph) {
+  if (state.settings.username) return '';
+  const id = detectIdentity(graph.lines);
+  if (!id) return '';
+  state.settings = { ...state.settings, username: id.name };
+  return ` Playing as ${id.name} (in ${Math.round(id.share * 100)}% of games); change it in Settings.`;
+}
+
+async function task(label, fn) {
+  if (state.busy) return;
+  state.busy = true; state.task = label; state.controller = new AbortController(); state.progress = null; state.error = ''; render();
   try { await fn(state.controller.signal); }
-  catch(e) { notify(state.controller?.signal.aborted?'Cancelled. Your saved repertoire was not replaced.':e.message,true); }
-  finally { state.engine?.close();state.engine=null;state.busy=false;state.controller=null;render(); }
+  catch (e) { notify(state.controller?.signal.aborted ? 'Cancelled. Nothing was lost; analysed positions are remembered.' : e.message, true); }
+  finally { state.engine?.close(); state.engine = null; state.busy = false; state.controller = null; render(); }
+}
+function updateProgress(p) {
+  state.progress = typeof p === 'string' ? p : { ...state.progress, ...p };
+  const bar = $('.taskbar');
+  if (bar) bar.outerHTML = taskBar();
+  $('[data-action="cancel"]')?.addEventListener('click', () => runAction('cancel'));
 }
 async function engine(signal) {
-  if(state.engine)return state.engine;
+  if (state.engine) return state.engine;
   let listener;
-  const cancelled=new Promise((_,reject)=>{listener=()=>reject(new DOMException('Cancelled','AbortError'));signal.addEventListener('abort',listener,{once:true});});
-  const loading=createEngine(message=>{if(!signal.aborted)updateProgress(message);}).then(e=>{if(signal.aborted){e.close();throw new DOMException('Cancelled','AbortError');}state.engine=e;return e;});
-  try{return await Promise.race([loading,cancelled]);}finally{signal.removeEventListener('abort',listener);}
+  const cancelled = new Promise((_, reject) => { listener = () => reject(new DOMException('Cancelled', 'AbortError')); signal.addEventListener('abort', listener, { once: true }); });
+  const loading = createEngine(m => { if (!signal.aborted) updateProgress(m); }).then(e => { if (signal.aborted) { e.close(); throw new DOMException('Cancelled', 'AbortError'); } state.engine = e; return e; });
+  try { return await Promise.race([loading, cancelled]); } finally { signal.removeEventListener('abort', listener); }
 }
 function bookTheory(fen) {
-  const node=state.book?.nodes[positionKey(fen)];
-  const moves=(node?.edges||[]).map(e=>({...e,white:e.white||0,draws:e.draws||0,black:e.black||0}));
-  return {source:'User PGN results',white:moves.reduce((n,m)=>n+m.white,0),draws:moves.reduce((n,m)=>n+m.draws,0),black:moves.reduce((n,m)=>n+m.black,0),moves};
+  const node = state.book?.nodes[positionKey(fen)];
+  const moves = (node?.edges || []).map(e => ({ ...e, white: e.white || 0, draws: e.draws || 0, black: e.black || 0 }));
+  return { source: 'User PGN results', white: moves.reduce((n, m) => n + m.white, 0), draws: moves.reduce((n, m) => n + m.draws, 0), black: moves.reduce((n, m) => n + m.black, 0), moves };
 }
-async function reference(fen,source,signal){try{return await getTheory(fen,source,signal);}catch(e){throw new Error(`Theory unavailable (${source}): ${e.message}`);}}
-async function runBacksolve() {
-  if(!state.graph.games)return;
-  await task(async signal=>{
-    if(state.source==='book'&&!state.book)throw new Error('No user-supplied book loaded. Import a book PGN or choose another reference.');
-    const e=await engine(signal); if(signal.aborted)throw new Error('Cancelled');
-    const settings={...state.settings}; const source=state.source;
-    // Only actual mainline PGN game results establish user-book WDL.
-    if(source==='none')settings.theoryPlies=0;
-    const result=await backsolve(state.sourceGraph||state.graph,{settings,signal,evaluate:async(fen,s)=>{if(signal.aborted)throw new Error('Cancelled');return e.evaluate(fen,s);},theory:fen=>source==='book'?bookTheory(fen):reference(fen,source,signal),onProgress:updateProgress});
-    if(signal.aborted)throw new Error('Cancelled');
-    const old=new Map(state.cards.map(c=>[c.id,c]));state.graph=result.graph;state.cards=result.cards.map(c=>old.has(c.id)&&old.get(c.id).uci===c.uci?{...c,...old.get(c.id),fen:c.fen,uci:c.uci,san:c.san}:c);state.path=[];state.inspection=null;await save();state.progress=`Complete · ${state.cards.length} training cards · ${progressText(result.stats)}`;notify('Backsolve complete. Browse your lines or start a recall session.');
+async function reference(fen, source, signal) { try { return await getTheory(fen, source, signal); } catch (e) { throw new Error(`Theory unavailable (${source}): ${e.message}`); } }
+async function grow() {
+  const source = state.sourceGraph || state.graph;
+  if (!source.games) return;
+  await task('Forging your repertoire', async signal => {
+    if (state.source === 'book' && !state.book) throw new Error('No book loaded. Import a book PGN in Settings or choose another opening reference.');
+    const e = await engine(signal);
+    const settings = { ...state.settings }, ref = state.source;
+    if (ref === 'none') settings.theoryPlies = 0;
+    const cache = state.analysisCache, theoryCache = ref === 'book' || ref === 'none' ? {} : (state.theoryCache[ref] ||= {});
+    updateProgress({ lines: 0, totalLines: (source.lines || []).length });
+    let last = 0;
+    const result = await backsolve(source, { settings, signal, cache, theoryCache,
+      evaluate: (fen, s) => { if (signal.aborted) throw new Error('Cancelled'); return e.evaluate(fen, s); },
+      theory: ref === 'book' ? bookTheory : ref === 'none' ? undefined : fen => reference(fen, ref, signal),
+      onProgress: p => { updateProgress(p); if (Date.now() - last > 15000) { last = Date.now(); persist().catch(() => {}); } } });
+    const old = new Map(state.cards.map(c => [c.id, c]));
+    state.graph = result.graph;
+    state.cards = result.cards.map(c => { const o = old.get(c.id); return o && o.uci === c.uci ? { ...c, due: o.due, interval: o.interval, ease: o.ease, repetitions: o.repetitions, lapses: o.lapses, reviewed: o.reviewed } : c; });
+    state.mistakes = result.mistakes; state.grownAt = Date.now(); state.grownGames = source.games; state.path = []; state.inspection = null; contextCache.clear();
+    await save();
+    const st = result.stats;
+    notify(`Repertoire ready: ${state.cards.length} positions, ${st.yourMistakes} of your mistakes and ${st.opponentMistakes} opponent slips found.`);
   });
 }
-async function inspectMaia() {
-  const fen=boardFen(),key=positionKey(fen);
-  await task(async signal=>{
-    notify('Loading Maia and predicting moves…');
-    const rating=state.settings.maiaRating||MAIA_RATING;
-    const maia=await predictMaia(fen,{signal,rating});
-    signal.throwIfAborted();
-    const previous=state.inspection?.key===key?state.inspection:state.graph.nodes[key];
-    state.inspection={key,theory:previous?.theory,analysis:previous?.analysis,maia,maiaRating:rating};
-    notify('');
-  });
-}
-async function inspect(kind) {
-  const fen=boardFen(),key=positionKey(fen);
-  await task(async signal=>{const result={...(state.inspection?.key===key?state.inspection:{key})};if(kind==='evaluate'){const e=await engine(signal);if(signal.aborted)throw new Error('Cancelled');result.analysis=await e.evaluate(fen,state.settings);}else if(state.source==='book'){const node=state.book?.nodes[positionKey(fen)];if(!state.book)throw new Error('Theory unavailable: no user book loaded.');result.theory={userBook:true,total:node?.edges.reduce((s,e)=>s+e.count,0)||0,moves:node?.edges||[]};}else {if(state.source==='none')throw new Error('Theory is disabled. Choose a reference in Backsolve.');result.theory=await reference(fen,state.source,signal);}if(signal.aborted)return;state.inspection=result;if(state.graph.nodes[key]){Object.assign(state.graph.nodes[key],{...(result.analysis?{analysis:result.analysis}:{}),...(result.theory?{theory:result.theory}:{})});await save();}state.progress='Position inspection complete.';});
-}
-async function importRemote() {
-  const form=$('#archive-form'), data=new FormData(form);
-  const platform=data.get('platform'), username=String(data.get('username')).trim();
-  const maxGames=data.get('history')==='all'?Infinity:Number(data.get('history'));
-  const minMoves=Number(data.get('minMoves')), timeControls=data.getAll('speed');
-  const dates=['from','to'].map(k=>data.get(k)||'');
-  const since=dates[0]?Date.parse(dates[0]+'T00:00:00Z'):undefined;
-  const until=dates[1]?Date.parse(dates[1]+'T23:59:59.999Z'):undefined;
-  if(!username||!timeControls.length||since>until) return notify('Enter a username, choose a time control and check the date range.',true);
-  if(data.get('processing')==='cloud'){if(platform==='chesscom')return notify('Cloud mode currently fetches Lichess directly. For Chess.com use the native CLI or upload a PGN through the cloud tools.',true);await runCloudArchive({platform,username,minMoves,timeControls,since,until,maxGames:Number.isFinite(maxGames)?maxGames:null});return;}
-  state.archive={platform,username,history:data.get('history'),minMoves,timeControls,from:dates[0],to:dates[1]};
-  await task(async signal=>{
-    const before=state.sourceGraph||state.graph;
-    let graph=structuredClone(before), capacityStop=false;
+async function importRemote({ platform, username }, sync = false) {
+  const form = $('#archive-form'), data = form ? new FormData(form) : null;
+  const history = data?.get('history') || state.archive?.history || '300';
+  const maxGames = history === 'all' ? Infinity : Number(history);
+  const minMoves = Number(data?.get('minMoves') ?? state.archive?.minMoves ?? 0);
+  const timeControls = data ? data.getAll('speed') : state.archive?.timeControls || ['bullet', 'blitz', 'rapid', 'classical'];
+  const dates = data ? ['from', 'to'].map(k => data.get(k) || '') : [state.archive?.from || '', state.archive?.to || ''];
+  let since = dates[0] ? Date.parse(dates[0] + 'T00:00:00Z') : undefined;
+  const until = dates[1] ? Date.parse(dates[1] + 'T23:59:59.999Z') : undefined;
+  if (sync && state.profile?.lastSync) since = Math.max(since || 0, state.profile.lastSync - 86400000);
+  if (!/^[\w-]{1,30}$/.test(username) || !timeControls.length || since > until) return notify('Enter a valid username, choose at least one time control and check the dates.', true);
+  if (data?.get('processing') === 'cloud') {
+    if (platform === 'chesscom') return notify('Cloud processing currently fetches Lichess only. For Chess.com use the native tool or upload a PGN.', true);
+    return runCloudArchive({ platform, username, minMoves, timeControls, since, until, maxGames: Number.isFinite(maxGames) ? maxGames : null });
+  }
+  state.archive = { history, minMoves, timeControls, from: dates[0], to: dates[1] };
+  let added = 0;
+  await task(sync ? 'Syncing new games' : `Importing ${username}`, async signal => {
+    const before = state.sourceGraph || state.graph;
+    const graph = structuredClone(before);
+    let capacityStop = false;
     try {
-      const result=await fetchGames(platform,username,{maxGames,minMoves,timeControls,since,until,signal,
-        onProgress:p=>updateProgress(`Scanned ${p.scanned} · ${p.matched} matching`),
-        onBatch:async text=>{
-          signal.throwIfAborted();
-          const result=appendArchiveBatch(graph,text,{maxStoredPlies:Math.max(80,state.settings.maxPly)});
-          if(result.stopped){capacityStop=true;throw new Error(result.reason);}
-          await new Promise(resolve=>setTimeout(resolve,0));
-        }});
-      signal.throwIfAborted();
-      const added=graph.games-before.games;
-      if(added){await persist({graph,sourceGraph:graph});state.sourceGraph=graph;state.graph=graph;state.path=[];state.inspection=null;state.drill=null;}
-      state.progress=`${result.scanned} scanned · ${result.matched} matched`;
-      notify(added ? `Imported ${added} new ${added===1?'game':'games'}.` : 'No new matching games.');
-    }catch(error){
-      if(capacityStop){
-        const added=graph.games-before.games;
-        if(added){await persist({graph,sourceGraph:graph});state.sourceGraph=graph;state.graph=graph;state.path=[];state.inspection=null;}
-        state.progress='Archive capacity reached. Saved games are ready to backsolve.';
-        notify(`Archive capacity reached. Kept ${added} new games; backsolve the saved games or continue with cloud/native processing.`);
-        return;
-      }
-      throw error;
+      const result = await fetchGames(platform, username, { maxGames, minMoves, timeControls, since, until, signal,
+        onProgress: p => updateProgress(`Scanned ${p.scanned} · ${p.matched} matching`),
+        onBatch: async text => { signal.throwIfAborted(); const r = appendArchiveBatch(graph, text, { maxStoredPlies: Math.max(80, state.settings.maxPly) }); if (r.stopped) { capacityStop = true; throw new Error(r.reason); } await new Promise(r2 => setTimeout(r2, 0)); } });
+      added = graph.games - before.games;
+      finishImport(graph, added, platform, username);
+      notify(added ? `Imported ${added} new game${added === 1 ? '' : 's'} (${result.matched} matched).` : 'No new matching games.');
+    } catch (error) {
+      if (!capacityStop) throw error;
+      added = graph.games - before.games;
+      finishImport(graph, added, platform, username);
+      notify(`Archive capacity reached. Kept ${added} new games; analyse them, or use cloud/native processing for the rest.`);
     }
+    await save();
   });
+  if (added && !state.busy) await grow();
+}
+function finishImport(graph, added, platform, username) {
+  state.profile = { platform, username, lastSync: Date.now() };
+  if (!state.settings.username) state.settings = { ...state.settings, username };
+  if (added) { state.sourceGraph = graph; if (!state.cards.length) state.graph = graph; state.drill = null; contextCache.clear(); }
 }
 async function runCloudArchive(filters) {
-  await task(async signal=>{
-    if(state.cloudJob)throw new Error('Resume or delete the previous cloud job first.');
-    const base=cloudBase(state.settings.cloudUrl||DEFAULT_CLOUD_URL);
-    const created=await cloudRequest(base,'/jobs',{method:'POST',body:{...filters,settings:{mistakeCp:state.settings.mistakeCp,trainSide:state.settings.trainSide,depth:Math.min(14,state.settings.depth),maxPly:Math.min(64,state.settings.maxPly)}},signal});
-    state.cloudJob={base,id:created.id,token:created.token};
-    sessionStorage.setItem('repertoire-cloud-job',JSON.stringify(state.cloudJob));
+  await task('Cloud processing', async signal => {
+    if (state.cloudJob) throw new Error('Resume or delete the previous cloud job first.');
+    const base = cloudBase(state.settings.cloudUrl || DEFAULT_CLOUD_URL);
+    const created = await cloudRequest(base, '/jobs', { method: 'POST', body: { ...filters, settings: { mistakeCp: state.settings.mistakeCp, trainSide: state.settings.trainSide, depth: Math.min(14, state.settings.depth), maxPly: Math.min(64, state.settings.maxPly) } }, signal });
+    state.cloudJob = { base, id: created.id, token: created.token };
+    sessionStorage.setItem('repertoire-cloud-job', JSON.stringify(state.cloudJob));
     await continueCloudJob(signal);
   });
 }
 async function continueCloudJob(signal) {
-  const job=state.cloudJob;if(!job)throw new Error('No cloud job to resume.');
+  const job = state.cloudJob; if (!job) throw new Error('No cloud job to resume.');
   let status;
   do {
     signal.throwIfAborted();
-    status=await cloudRequest(job.base,`/jobs/${job.id}/step`,{method:'POST',token:job.token,signal});
-    updateProgress('Cloud · '+progressText(status));
-    if(status.status==='error'){notify(status.error||'Cloud processing stopped; partial results are available.',true);break;}
-    if(!['done','complete','completed'].includes(status.status))await new Promise(resolve=>setTimeout(resolve,500));
-  }while(!['done','complete','completed'].includes(status.status));
-  const result=await cloudRequest(job.base,`/jobs/${job.id}/result`,{token:job.token,signal});
+    status = await cloudRequest(job.base, `/jobs/${job.id}/step`, { method: 'POST', token: job.token, signal });
+    updateProgress('Cloud · ' + Object.entries(status).filter(([, v]) => typeof v !== 'object').map(([k, v]) => `${k}: ${v}`).join(' · '));
+    if (status.status === 'error') { notify(status.error || 'Cloud processing stopped; partial results are available.', true); break; }
+    if (!['done', 'complete', 'completed'].includes(status.status)) await new Promise(r => setTimeout(r, 500));
+  } while (!['done', 'complete', 'completed'].includes(status.status));
+  const result = await cloudRequest(job.base, `/jobs/${job.id}/result`, { token: job.token, signal });
   validateGraph(result.graph);
-  download('cloud-repertoire.json',JSON.stringify(result),'application/json');
-  state.progress='Restore the downloaded JSON under Export to begin training.';
-  notify(status.status==='error'?`Partial cloud repertoire downloaded. ${status.error||'Processing stopped early.'}`:'Cloud repertoire downloaded. Your current workspace has not been replaced.',status.status==='error');
+  download('cloud-repertoire.json', JSON.stringify(result), 'application/json');
+  notify(status.status === 'error' ? 'Partial cloud repertoire downloaded. Restore it in Settings.' : 'Cloud repertoire downloaded. Restore it in Settings to train it.', status.status === 'error');
 }
-function validateGraph(g) {
-  if(!g||g.version!==1||!g.nodes||!g.nodes[g.root]||!Number.isInteger(g.games)||g.games<0)throw new Error('Invalid repertoire graph.');
-  const entries=Object.entries(g.nodes);if(entries.length>200000)throw new Error('Backup exceeds the 200,000-position limit.');
-  if(g.lines!==undefined && (!Array.isArray(g.lines)||g.lines.length>100000))throw new Error('Invalid repertoire lines.');
-  for(const line of g.lines||[]){
-    if(!line||!g.nodes[line.root||g.root]||!Array.isArray(line.moves)||line.moves.length>2048||line.moves.some(uci=>typeof uci!=='string'||!/^([a-h][1-8]){2}[qrbn]?$/.test(uci)))throw new Error('Invalid repertoire line.');
-    if(!Number.isInteger(line.mistakePly)||line.mistakePly<0||line.mistakePly>=line.moves.length)delete line.mistakePly;
-  }
-  for(const [key,n]of entries){delete n.analysis;delete n.theory;delete n.maia;new Chess(n.fen);if(key!==positionKey(n.fen)||!Array.isArray(n.edges))throw new Error('Invalid position key or edges.');for(const e of n.edges){if(!Number.isInteger(e.count)||e.count<0||typeof e.san!=='string'||!/^([a-h][1-8]){2}[qrbn]?$/.test(e.uci))throw new Error('Invalid move data.');if(!g.nodes[e.to])throw new Error('Broken graph link.');const c=new Chess(n.fen);c.move({from:e.uci.slice(0,2),to:e.uci.slice(2,4),promotion:e.uci[4]});if(positionKey(c.fen())!==e.to)throw new Error('Illegal graph transition.');}}
+async function inspect(kind) {
+  const fen = currentFen(), key = currentKey();
+  await task(kind === 'evaluate' ? 'Stockfish' : 'Opening database', async signal => {
+    const result = { ...(state.inspection?.key === key ? state.inspection : { key }) };
+    if (kind === 'evaluate') { const e = await engine(signal); result.analysis = await e.evaluate(fen, state.settings); }
+    else if (state.source === 'book') { if (!state.book) throw new Error('Theory unavailable: no book loaded.'); const node = state.book.nodes[key]; result.theory = { userBook: true, total: node?.edges.reduce((s, e) => s + e.count, 0) || 0, moves: node?.edges || [] }; }
+    else { if (state.source === 'none') throw new Error('No opening reference selected. Choose one in Settings.'); result.theory = await reference(fen, state.source, signal); }
+    if (!signal.aborted) state.inspection = result;
+  });
+}
+async function inspectMaia() {
+  const fen = currentFen(), key = currentKey();
+  await task('Maia', async signal => {
+    const rating = state.settings.maiaRating || MAIA_RATING;
+    const maia = await predictMaia(fen, { signal, rating });
+    signal.throwIfAborted();
+    const previous = state.inspection?.key === key ? state.inspection : { key };
+    state.inspection = { ...previous, key, maia, maiaRating: rating };
+  });
 }
 async function restore(file) {
-  if(state.busy)return;
-  try { if(file.size>25*1024*1024)throw new Error('Backup limit is 25 MB.');const data=JSON.parse(await file.text());if(data.format!=='repertoire-forge'||data.version!==1)throw new Error('Not a supported Repertoire Forge backup.');validateGraph(data.graph);if(data.sourceGraph)validateGraph(data.sourceGraph);if(data.book)validateGraph(data.book);if(!Array.isArray(data.cards)||data.cards.length>100000)throw new Error('Invalid cards.');for(const c of data.cards){new Chess(c.fen);if(c.id!==positionKey(c.fen))throw new Error('Invalid card position identity.');if(!/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(c.uci)||!Number.isFinite(c.due)||!Number.isFinite(c.interval)||!Number.isFinite(c.ease)||!Number.isFinite(c.repetitions)||!Number.isFinite(c.lapses))throw new Error('Invalid review card.');const chess=new Chess(c.fen);chess.move({from:c.uci.slice(0,2),to:c.uci.slice(2,4),promotion:c.uci[4]});}const settings=boundedSettings({...data.settings||DEFAULT_SETTINGS,cloudUrl:state.settings.cloudUrl});if(!confirm('Replace your repertoire, book and review progress with this backup?'))return;Object.assign(state,{graph:data.graph,sourceGraph:data.sourceGraph||data.graph,cards:data.cards,book:data.book||null,settings,path:[],inspection:null,selected:null});await save();render();notify('Backup restored and saved locally.'); }catch(e){notify(`Restore failed: ${e.message}`,true);}
+  if (state.busy) return;
+  try {
+    if (file.size > 60 * 1024 * 1024) throw new Error('Backup limit is 60 MB.');
+    const data = JSON.parse(await file.text());
+    if (data.format !== 'repertoire-forge' || data.version !== 1) throw new Error('Not a supported Repertoire Forge backup.');
+    validateGraph(data.graph); if (data.sourceGraph) validateGraph(data.sourceGraph); if (data.book) validateGraph(data.book);
+    const cards = validateCards(data.cards);
+    const settings = boundedSettings({ ...DEFAULTS, ...(data.settings || {}), cloudUrl: state.settings.cloudUrl });
+    if (!confirm('Replace your games, repertoire and review progress with this backup?')) return;
+    Object.assign(state, { graph: data.graph, sourceGraph: data.sourceGraph || data.graph, cards, book: data.book || null, settings, mistakes: cleanMistakes(data.mistakes), profile: cleanProfile(data.profile),
+      analysisCache: cleanCache(data.analysisCache), theoryCache: { masters: cleanTheory(data.theoryCache?.masters), lichess: cleanTheory(data.theoryCache?.lichess) },
+      reviewLog: Array.isArray(data.reviewLog) ? data.reviewLog.filter(e => Number.isFinite(e?.t)).map(e => ({ t: e.t, fresh: Boolean(e.fresh), correct: Boolean(e.correct) })) : [], path: [], inspection: null,
+      grownGames: Number.isInteger(data.grownGames) ? data.grownGames : cards.length ? (data.sourceGraph || data.graph).games : 0,
+      source: ['masters', 'lichess', 'book', 'none'].includes(data.source) ? data.source : 'masters' });
+    contextCache.clear(); await save(); render(); notify('Backup restored.');
+  } catch (e) { notify(`Restore failed: ${e.message}`, true); }
 }
-function boundedSettings(s) {
-  const out={...DEFAULT_SETTINGS,cloudUrl:s.cloudUrl?.trim()?cloudBase(s.cloudUrl.trim()):DEFAULT_CLOUD_URL,maiaRating:Number(s.maiaRating||MAIA_RATING)};if(!Number.isInteger(out.maiaRating)||out.maiaRating<1000||out.maiaRating>2000||out.maiaRating%100)throw new Error('Invalid Maia Elo');const bounds={mistakeCp:[1,500],depth:[4,20],maxPly:[2,160],theoryPlies:[0,40],minTheoryGames:[1,1000000],maxTheoryDrop:[0,0.5]};
-  for(const[k,[min,max]]of Object.entries(bounds)){const v=Number(s[k]);if(!Number.isFinite(v)||v<min||v>max||(k!=='maxTheoryDrop'&&!Number.isInteger(v)))throw new Error(`Invalid setting: ${k}. Expected ${min}–${max}.`);out[k]=v;}
-  if(!['both','white','black'].includes(s.trainSide))throw new Error('Invalid training side.');out.trainSide=s.trainSide;out.username=String(s.username||'').trim().slice(0,40);return out;
-}
+
 function bind() {
-  if($('#archive-form'))$('#archive-form').onsubmit=e=>{e.preventDefault();importRemote();};
-  if($('#pgn'))$('#pgn').oninput=e=>{state.draft=e.target.value;};
-  document.querySelectorAll('[data-workspace]').forEach(b=>b.onclick=()=>{if(state.workspace!==b.dataset.workspace)state.drill=null;state.workspace=b.dataset.workspace;state.selected=null;state.revealed=false;state.reviewId=null;render();});
-  document.querySelectorAll('[data-action]').forEach(b=>b.onclick=()=>runAction(b.dataset.action));
-  document.querySelectorAll('[data-to]').forEach(b=>b.onclick=()=>navigate(b.dataset.to));document.querySelectorAll('[data-jump]').forEach(b=>b.onclick=()=>{state.path=JSON.parse(b.dataset.jump);state.selected=null;state.inspection=null;render();});
-  document.querySelectorAll('[data-grade]').forEach(b=>b.onclick=async()=>{const card=review();if(!card||!state.revealed)return;state.cards=state.cards.map(c=>c.id===card.id?reviewCard(c,b.dataset.grade):c);state.revealed=false;state.reviewId=null;await save();render();});
-  for(const[id,book]of [['pgn-file',false],['book-file',true]])if($('#'+id))$('#'+id).onchange=async e=>{const f=e.target.files[0];if(!f)return;if(f.size>10*1024*1024)return notify('PGN limit is 10 MB. Split the file before importing.',true);await importText(await f.text(),book);if(book&&!$('#settings-dialog').open)$('#settings-dialog').showModal();};
-  if($('#restore-file'))$('#restore-file').onchange=e=>{if(e.target.files[0])restore(e.target.files[0]);};
-  if($('#drill-side'))$('#drill-side').onchange=e=>{state.drillSide=e.target.value;if(!state.drill)renderBoard();};
-  if($('#drill-root'))$('#drill-root').onchange=e=>{state.drillRoot=e.target.value;};
-  if($('#root-select'))$('#root-select').onchange=e=>{state.graph={...state.graph,root:e.target.value};state.path=[];state.selected=null;state.inspection=null;render();};
-  $('#settings-form').onsubmit=async e=>{e.preventDefault();try{state.settings=boundedSettings(Object.fromEntries(new FormData(e.target)));state.source=$('#theory-source').value;await save();render();$('[data-action="settings"]').focus();notify('Settings saved for the next analysis.');}catch(error){notify(error.message,true);}};
+  document.querySelectorAll('button[data-view]').forEach(b => { b.onclick = () => { state.view = b.dataset.view; state.answer = null; window.scrollTo?.(0, 0); render(); }; });
+  document.querySelectorAll('[data-action]').forEach(b => { b.onclick = () => runAction(b.dataset.action); });
+  document.querySelectorAll('[data-to]').forEach(b => { b.onclick = () => { state.path.push(b.dataset.to); state.inspection = null; render(); }; });
+  document.querySelectorAll('[data-crumb]').forEach(b => { b.onclick = () => { state.path = state.path.slice(0, Number(b.dataset.crumb)); state.inspection = null; render(); }; });
+  document.querySelectorAll('[data-side]').forEach(b => { b.onclick = () => { state.side = b.dataset.side; state.path = []; state.inspection = null; render(); }; });
+  document.querySelectorAll('[data-side-open]').forEach(b => { b.onclick = () => { state.side = b.dataset.sideOpen; state.path = []; state.view = 'repertoire'; render(); }; });
+  document.querySelectorAll('[data-leaks-tab]').forEach(b => { b.onclick = () => { state.leaksTab = b.dataset.leaksTab; state.view = 'leaks'; render(); }; });
+  document.querySelectorAll('[data-train]').forEach(b => { b.onclick = () => { state.trainMode = b.dataset.train; state.view = 'train'; state.answer = null; render(); }; });
+  document.querySelectorAll('[data-drill-side]').forEach(b => { b.onclick = () => { state.drillSide = b.dataset.drillSide; state.drill = null; render(); }; });
+  document.querySelectorAll('[data-grade]').forEach(b => { b.onclick = () => grade(b.dataset.grade); });
+  document.querySelectorAll('[data-open-key]').forEach(b => { b.onclick = () => openKey(b.dataset.openKey); });
+  document.querySelectorAll('[data-practice]').forEach(b => { b.onclick = () => { const card = cardFor(b.dataset.practice); if (!card) return notify('That position is not in your training set (the other colour may be excluded in Settings).', true); state.view = 'train'; state.trainMode = 'review'; state.reviewId = card.id; state.answer = null; render(); }; });
+  const connect = $('#connect-form');
+  if (connect) connect.onsubmit = e => { e.preventDefault(); const d = new FormData(connect); importRemote({ platform: d.get('platform'), username: String(d.get('username')).trim() }); };
+  if ($('#pgn')) $('#pgn').oninput = e => { state.draft = e.target.value; };
+  for (const [id, isBook] of [['pgn-file', false], ['book-file', true]]) if ($('#' + id)) $('#' + id).onchange = async e => { const f = e.target.files[0]; if (!f) return; if (f.size > 10 * 1024 * 1024) return notify('PGN limit is 10 MB. Split the file first.', true); await importText(await f.text(), isBook); };
+  if ($('#restore-file')) $('#restore-file').onchange = e => { if (e.target.files[0]) restore(e.target.files[0]); };
+  const sf = $('#settings-form');
+  if (sf) sf.onsubmit = async e => {
+    e.preventDefault();
+    try {
+      const values = Object.fromEntries(new FormData(sf));
+      state.settings = boundedSettings({ ...values, theme: values.theme || state.settings.theme });
+      state.source = values.source;
+      $('#settings-dialog').close(); await save(); render(); notify('Settings saved.');
+    } catch (error) { notify(error.message, true); }
+  };
+}
+function openKey(key) {
+  const ctx = context(key);
+  if (!ctx) return;
+  const c = new Chess(ctx.start === rootFen() ? rootFen() : ctx.start);
+  if (positionKey(c.fen()) !== state.graph.root) return notify('That line starts from a different position.', true);
+  const path = [];
+  for (const u of ctx.ucis) { c.move({ from: u.slice(0, 2), to: u.slice(2, 4), promotion: u[4] }); path.push(positionKey(c.fen())); }
+  state.side = key.split(' ')[1]; state.path = path; state.inspection = null; state.view = 'repertoire'; render();
 }
 async function runAction(action) {
-  const actions={
-    'start-drill':()=>{if(state.busy)return;state.drill=startDrill(state.graph,$('#drill-side').value,$('#drill-root')?.value||state.graph.root);state.selected=null;state.notice='';replyToDrill();render();},
-    'resume-cloud':()=>task(signal=>continueCloudJob(signal)),
-    'delete-cloud':async()=>{if(state.cloudJob){const j=state.cloudJob;await cloudRequest(j.base,`/jobs/${j.id}`,{method:'DELETE',token:j.token});state.cloudJob=null;sessionStorage.removeItem('repertoire-cloud-job');render();}},
-    maia:()=>state.maiaAllowed?inspectMaia():$('#maia-dialog').showModal(),
-    'load-maia':()=>{state.maiaAllowed=true;return inspectMaia();},
-    settings:()=>$('#settings-dialog').showModal(),sources:()=>$('#sources-dialog').showModal(),'close-dialog':()=>document.querySelectorAll('dialog[open]').forEach(d=>d.close()),
-    flip:()=>{state.flipped=!state.flipped;renderBoard();},root:()=>{state.path=[];state.selected=null;state.inspection=null;render();},back:()=>{state.path.pop();state.selected=null;state.inspection=null;render();},next:()=>{const e=visibleEdges()[0];if(e)navigate(e.to);},end:()=>{const seen=new Set(state.path);let e;while((e=visibleEdges()[0])&&!seen.has(e.to)&&state.path.length<200){state.path.push(e.to);seen.add(e.to);}state.selected=null;state.inspection=null;render();},
-    import:()=>importText($('#pgn').value),sample:()=>importText(SAMPLE),fetch:importRemote,backsolve:runBacksolve,cancel:()=>{state.controller?.abort();state.engine?.close();state.engine=null;updateProgress('Cancelling…');},evaluate:()=>inspect('evaluate'),theory:()=>inspect('theory'),reveal:()=>{state.reviewId=review()?.id;state.revealed=true;render();},
-    'copy-fen':async()=>{await navigator.clipboard.writeText(boardFen());notify('FEN copied.');},
-    'export-pgn':()=>download('repertoire.pgn',exportPgn(state.graph),'application/x-chess-pgn'),'export-csv':()=>download('repertoire-cards.csv',exportCsv(state.cards),'text/csv'),
-    'export-anki':async()=>{const data=await exportAnki(state.cards);download('repertoire-forge.apkg',data,'application/octet-stream');notify('Anki deck downloaded.');},
-    backup:()=>download('repertoire-forge.json',JSON.stringify({format:'repertoire-forge',version:1,createdAt:new Date().toISOString(),graph:state.graph,sourceGraph:state.sourceGraph,cards:state.cards,book:state.book,settings:state.settings},null,2),'application/json'),
-    reset:async()=>{if(state.busy)return;if(confirm('Delete the saved repertoire and all training cards? Export a backup first if needed.')){state.graph=blankGraph();state.sourceGraph=null;state.cards=[];state.path=[];state.inspection=null;await save();render();notify('Repertoire and cards cleared. Your book and settings were kept.');}}
+  const actions = {
+    settings: () => $('#settings-dialog').showModal(),
+    'close-dialog': () => document.querySelectorAll('dialog[open]').forEach(d => d.close()),
+    sample: () => importText(SAMPLE), import: () => importText($('#pgn').value), grow, cancel: () => { state.controller?.abort(); state.engine?.close(); state.engine = null; updateProgress('Cancelling…'); },
+    sync: () => state.profile && importRemote(state.profile, true),
+    'start-review': () => { state.view = 'train'; state.trainMode = 'review'; state.answer = null; state.reviewId = null; render(); },
+    reveal: () => { const c = currentReview(); if (c) { state.reviewId = c.id; state.answer = { uci: null, san: '', correct: false, revealed: true }; render(); } },
+    'start-drill': startDrillSession,
+    flip: () => { state.side = state.side === 'w' ? 'b' : 'w'; render(); },
+    first: () => { state.path = []; state.inspection = null; render(); },
+    back: () => { state.path.pop(); state.inspection = null; render(); },
+    next: () => { const e = continuations()[0]; if (e) { state.path.push(e.to); state.inspection = null; render(); } },
+    last: () => { let e; const seen = new Set(state.path); while ((e = continuations()[0]) && !seen.has(e.to) && state.path.length < 200) { state.path.push(e.to); seen.add(e.to); } state.inspection = null; render(); },
+    evaluate: () => inspect('evaluate'), theory: () => inspect('theory'),
+    maia: () => state.maiaAllowed ? inspectMaia() : $('#maia-dialog').showModal(),
+    'load-maia': () => { $('#maia-dialog').close(); state.maiaAllowed = true; return inspectMaia(); },
+    'copy-fen': async () => { await navigator.clipboard.writeText(currentFen()); notify('FEN copied.'); },
+    'resume-cloud': () => task('Cloud processing', signal => continueCloudJob(signal)),
+    'delete-cloud': async () => { if (state.cloudJob) { const j = state.cloudJob; await cloudRequest(j.base, `/jobs/${j.id}`, { method: 'DELETE', token: j.token }); state.cloudJob = null; sessionStorage.removeItem('repertoire-cloud-job'); render(); } },
+    'export-pgn': () => download('repertoire.pgn', exportPgn(state.graph), 'application/x-chess-pgn'),
+    'export-csv': () => download('repertoire-cards.csv', exportCsv(state.cards), 'text/csv'),
+    'export-anki': async () => { download('repertoire-forge.apkg', await exportAnki(state.cards), 'application/octet-stream'); notify('Anki deck downloaded.'); },
+    backup: () => download('repertoire-forge.json', JSON.stringify({ format: 'repertoire-forge', version: 1, createdAt: new Date().toISOString(), ...snapshot() }), 'application/json'),
+    reset: async () => {
+      if (state.busy || !confirm('Delete all games, the repertoire and review progress? Download a backup first if you may want them back.')) return;
+      Object.assign(state, { graph: blankGraph(), sourceGraph: null, cards: [], mistakes: [], path: [], inspection: null, profile: null, analysisCache: {}, reviewLog: [], drill: null, view: 'home', grownGames: 0 });
+      contextCache.clear(); $('#settings-dialog')?.close(); await save(); render(); notify('Workspace cleared. Book and settings were kept.');
+    },
   };
-  try { await actions[action]?.(); } catch(e){notify(e.message,true);}
+  try { await actions[action]?.(); } catch (e) { notify(e.message, true); }
 }
-document.addEventListener('keydown',e=>{if(['Memorize','Play'].includes(state.workspace)||['INPUT','TEXTAREA','SELECT'].includes(e.target.tagName)||document.querySelector('dialog[open]'))return;if(e.key==='ArrowLeft'){e.preventDefault();runAction('back');}if(e.key==='ArrowRight'){e.preventDefault();runAction('next');}});
+document.addEventListener('keydown', e => {
+  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName) || document.querySelector('dialog[open]') || e.target.closest?.('[data-square]') && e.key.startsWith('Arrow')) return;
+  if (state.view === 'repertoire' && e.key === 'ArrowLeft') { e.preventDefault(); runAction('back'); }
+  if (state.view === 'repertoire' && e.key === 'ArrowRight') { e.preventDefault(); runAction('next'); }
+  if (state.view === 'train' && state.trainMode === 'review' && state.answer && /^[1-4]$/.test(e.key)) grade(['again', 'hard', 'good', 'easy'][Number(e.key) - 1]);
+});
+
 async function init() {
-  let storageError;
-  try{const j=JSON.parse(sessionStorage.getItem('repertoire-cloud-job'));if(j&&typeof j.id==='string'&&typeof j.token==='string')state.cloudJob=j;}catch{}
-  try { db=await openStore();const data=await new Promise((resolve,reject)=>{const req=db.transaction('state').objectStore('state').get('workspace');req.onsuccess=()=>resolve(req.result);req.onerror=()=>reject(req.error);});if(data){validateGraph(data.graph);if(data.sourceGraph)validateGraph(data.sourceGraph);if(data.book)validateGraph(data.book);state.draft=data.draft||'';state.graph=data.graph;state.sourceGraph=data.sourceGraph||data.graph;state.cards=data.cards||[];state.book=data.book||null;state.settings=boundedSettings({...DEFAULT_SETTINGS,...data.settings});state.source=['masters','lichess','book','none'].includes(data.source)?data.source:'masters';} }catch(e){storageError=`Local storage unavailable: ${e.message}. Export backups before closing.`;}
-  if(storageError)state.storageError=storageError;render();
-  if('serviceWorker'in navigator && import.meta.env.PROD){try{const registration=await navigator.serviceWorker.register('./sw.js');await navigator.serviceWorker.ready;const offlineAssets=['engine/stockfish-17.1-lite-single-03e3232.js','engine/stockfish-17.1-lite-single-03e3232.wasm','vendor/sql-wasm.wasm'].map(path=>new URL(path,location.href).href);const assets=[...offlineAssets,...[...document.querySelectorAll('script[src],link[rel="stylesheet"],link[rel="modulepreload"]')].map(el=>el.src||el.href)];const worker=registration.active||registration.waiting||registration.installing;worker?.postMessage({type:'CACHE_ASSETS',urls:assets});}catch(e){notify(`Offline cache unavailable: ${e.message}. App remains usable online.`,true);}}
+  try { const j = JSON.parse(sessionStorage.getItem('repertoire-cloud-job')); if (j && typeof j.id === 'string' && typeof j.token === 'string') state.cloudJob = j; } catch { /* none */ }
+  try {
+    db = await openStore();
+    const data = await new Promise((resolve, reject) => { const req = db.transaction('state').objectStore('state').get('workspace'); req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
+    if (data) {
+      validateGraph(data.graph); if (data.sourceGraph) validateGraph(data.sourceGraph); if (data.book) validateGraph(data.book);
+      Object.assign(state, { draft: data.draft || '', graph: data.graph, sourceGraph: data.sourceGraph || data.graph, cards: validateCards(data.cards || []), book: data.book || null,
+        settings: boundedSettings({ ...DEFAULTS, ...data.settings }), source: ['masters', 'lichess', 'book', 'none'].includes(data.source) ? data.source : 'masters',
+        mistakes: cleanMistakes(data.mistakes), profile: cleanProfile(data.profile), analysisCache: cleanCache(data.analysisCache),
+        theoryCache: { masters: cleanTheory(data.theoryCache?.masters), lichess: cleanTheory(data.theoryCache?.lichess) },
+        reviewLog: Array.isArray(data.reviewLog) ? data.reviewLog.filter(e => Number.isFinite(e?.t)) : [], grownAt: Number(data.grownAt) || 0, grownGames: Number.isInteger(data.grownGames) ? data.grownGames : (data.cards?.length ? (data.sourceGraph || data.graph).games : 0) });
+      if (state.profile && !state.settings.username) state.settings.username = state.profile.username;
+    }
+  } catch (e) { state.storageError = `Local storage unavailable: ${e.message}. Download backups before closing.`; }
+  render();
+  window.__forgeReady = true;
+  if ('serviceWorker' in navigator && import.meta.env.PROD) {
+    try {
+      const registration = await navigator.serviceWorker.register('./sw.js'); await navigator.serviceWorker.ready;
+      const offline = ['engine/stockfish-17.1-lite-single-03e3232.js', 'engine/stockfish-17.1-lite-single-03e3232.wasm', 'vendor/sql-wasm.wasm', ...['w', 'b'].flatMap(c => [...'kqrbnp'].map(t => `pieces/${c}${t}.svg`))].map(p => new URL(p, location.href).href);
+      const assets = [...offline, ...[...document.querySelectorAll('script[src],link[rel="stylesheet"],link[rel="modulepreload"]')].map(el => el.src || el.href)];
+      (registration.active || registration.waiting || registration.installing)?.postMessage({ type: 'CACHE_ASSETS', urls: assets });
+    } catch (e) { notify(`Offline cache unavailable: ${e.message}. The app still works online.`, true); }
+  }
 }
-if('serviceWorker'in navigator)navigator.serviceWorker.addEventListener('message',event=>{if(event.data?.type==='CACHE_STATUS'&&event.data.failed?.length)notify('Offline cache incomplete. Keep internet connected and reload to cache the engine and export assets.',true);});
+if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', event => { if (event.data?.type === 'CACHE_STATUS' && event.data.failed?.length) notify('Offline cache incomplete. Stay online and reload to finish caching.', true); });
+matchMedia('(prefers-color-scheme: dark)').addEventListener?.('change', () => { if (state.settings.theme === 'auto') render(); });
 init();

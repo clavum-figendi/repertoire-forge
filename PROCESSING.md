@@ -1,6 +1,6 @@
 # Processing formats
 
-Repertoire Forge supports browser, Cloudflare serverless, and native command-line preparation. All produce the same JSON workspace format; use **Export → Choose backup** on web/Android to load prepared positions for Memorize and Play.
+Repertoire Forge supports browser, Cloudflare serverless, and native command-line preparation. All produce the same JSON workspace format; use **Settings → Restore** on web/Android to load prepared positions for training.
 
 ## Maia Elo
 
@@ -8,7 +8,7 @@ Settings → Maia Elo selects below-1100 through 2000+ in 100-point buckets. The
 
 ## Browser capacity
 
-An archive capacity stop retains the successfully parsed games, including completed games in the current batch. Press **Backsolve repertoire** to continue with them. Network errors and user cancellation still leave the previous workspace untouched. The browser is intentionally bounded; larger archives belong in the native or serverless preparation path.
+An archive capacity stop retains the successfully parsed games, including completed games in the current batch. Press **Analyse** to continue with them. Network errors and user cancellation still leave the previous workspace untouched. The browser is intentionally bounded; larger archives belong in the native or serverless preparation path.
 
 ## Cloudflare Free
 

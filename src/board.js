@@ -1,0 +1,149 @@
+import { Chess } from 'chess.js';
+
+const NAMES = { k: 'king', q: 'queen', r: 'rook', b: 'bishop', n: 'knight', p: 'pawn' };
+const BASE = import.meta.env?.BASE_URL || './';
+export const pieceSrc = (color, type) => `${BASE}pieces/${color}${type}.svg`;
+const FILES = 'abcdefgh';
+
+function squareXY(square, flipped) {
+  let x = FILES.indexOf(square[0]), y = 8 - Number(square[1]);
+  if (flipped) { x = 7 - x; y = 7 - y; }
+  return [x + 0.5, y + 0.5];
+}
+
+function arrowSvg(arrows, flipped) {
+  return arrows.map(({ from, to, kind = 'good', weight = 1 }) => {
+    const [x1, y1] = squareXY(from, flipped), [x2, y2] = squareXY(to, flipped);
+    const len = Math.hypot(x2 - x1, y2 - y1) || 1, ux = (x2 - x1) / len, uy = (y2 - y1) / len;
+    const width = 0.08 + 0.1 * weight, head = 0.3 + 0.12 * weight, half = 0.2 + 0.08 * weight;
+    const bx = x2 - ux * (head + 0.1), by = y2 - uy * (head + 0.1);
+    const tip = [[x2 - ux * 0.1, y2 - uy * 0.1], [bx - uy * half, by + ux * half], [bx + uy * half, by - ux * half]].map(p => p.map(n => n.toFixed(3)).join(',')).join(' ');
+    return `<g class="arrow arrow-${kind}"><line x1="${(x1 + ux * 0.2).toFixed(3)}" y1="${(y1 + uy * 0.2).toFixed(3)}" x2="${bx.toFixed(3)}" y2="${by.toFixed(3)}" stroke-width="${width.toFixed(3)}"/><polygon points="${tip}"/></g>`;
+  }).join('');
+}
+
+/**
+ * Interactive board. options: fen, flipped, interactive, onMove(uci) (may return a promise),
+ * arrows [{from,to,kind,weight}], last {from,to}, marks {square: 'good'|'bad'}.
+ * Supports tap-to-move and drag-and-drop, legal-move dots and promotion choice.
+ */
+export function mountBoard(root, options) {
+  let selected = null, drag = null;
+  const o = { interactive: false, flipped: false, arrows: [], marks: {}, ...options };
+  function draw() {
+    const chess = new Chess(o.fen);
+    const legal = selected ? chess.moves({ square: selected, verbose: true }) : [];
+    const ranks = o.flipped ? [1, 2, 3, 4, 5, 6, 7, 8] : [8, 7, 6, 5, 4, 3, 2, 1], files = o.flipped ? [...FILES].reverse() : [...FILES];
+    let html = '';
+    ranks.forEach((rank, ri) => files.forEach((file, fi) => {
+      const sq = file + rank, p = chess.get(sq), dark = (rank + FILES.indexOf(file)) % 2 === 1;
+      const target = legal.some(m => m.to === sq);
+      const check = p?.type === 'k' && p.color === chess.turn() && chess.isCheck();
+      const cls = ['sq', dark ? 'dark' : 'light', selected === sq && 'selected', target && 'target', p && 'occupied',
+        (o.last?.from === sq || o.last?.to === sq) && 'last', o.marks[sq] && 'mark-' + o.marks[sq], check && 'check'].filter(Boolean).join(' ');
+      html += `<button type="button" class="${cls}" data-square="${sq}" aria-label="${sq} ${p ? `${p.color === 'w' ? 'white' : 'black'} ${NAMES[p.type]}` : 'empty'}" tabindex="${sq === (selected || (o.flipped ? 'e7' : 'e2')) ? 0 : -1}">`
+        + (fi === 0 ? `<span class="coord rank">${rank}</span>` : '') + (ri === 7 ? `<span class="coord file">${file}</span>` : '')
+        + (p ? `<img src="${pieceSrc(p.color, p.type)}" alt="" draggable="false">` : '') + '</button>';
+    }));
+    root.innerHTML = `<div class="board-grid ${o.interactive ? 'interactive' : ''}" role="grid" aria-label="Chess board">${html}</div><svg class="board-arrows" viewBox="0 0 8 8" aria-hidden="true">${arrowSvg(o.arrows, o.flipped)}</svg>`;
+  }
+  async function attempt(from, to) {
+    const chess = new Chess(o.fen);
+    const moves = chess.moves({ square: from, verbose: true }).filter(m => m.to === to);
+    if (!moves.length) return false;
+    let promotion = '';
+    if (moves.some(m => m.promotion)) {
+      promotion = await choosePromotion(chess.turn());
+      if (!promotion) { selected = null; draw(); return true; }
+    }
+    selected = null;
+    await o.onMove?.(from + to + promotion);
+    return true;
+  }
+  async function tap(square) {
+    if (!o.interactive) return;
+    if (selected && selected !== square && await attempt(selected, square)) return;
+    const p = new Chess(o.fen).get(square);
+    selected = p && p.color === new Chess(o.fen).turn() && selected !== square ? square : null;
+    draw();
+    root.querySelector(`[data-square="${square}"]`)?.focus({ preventScroll: true });
+  }
+  root.onpointerdown = e => {
+    const b = e.target.closest('[data-square]');
+    if (!b || !o.interactive || e.button > 0) return;
+    const p = new Chess(o.fen).get(b.dataset.square);
+    drag = { from: b.dataset.square, x: e.clientX, y: e.clientY, id: e.pointerId, ghost: null, movable: p && p.color === new Chess(o.fen).turn() };
+    if (drag.movable) root.setPointerCapture(e.pointerId);
+  };
+  root.onpointermove = e => {
+    if (!drag?.movable || drag.id !== e.pointerId) return;
+    if (!drag.ghost && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 6) return;
+    if (!drag.ghost) {
+      const p = new Chess(o.fen).get(drag.from), from = root.querySelector(`[data-square="${drag.from}"]`);
+      selected = drag.from; draw();
+      drag.ghost = document.createElement('img');
+      drag.ghost.src = pieceSrc(p.color, p.type); drag.ghost.className = 'drag-ghost'; drag.ghost.alt = '';
+      drag.ghost.style.width = drag.ghost.style.height = from.getBoundingClientRect().width + 'px';
+      document.body.append(drag.ghost);
+      root.querySelector(`[data-square="${drag.from}"]`).classList.add('lifted');
+    }
+    drag.ghost.style.left = e.clientX + 'px'; drag.ghost.style.top = e.clientY + 'px';
+  };
+  root.onpointerup = e => {
+    if (!drag || drag.id !== e.pointerId) return;
+    const d = drag; drag = null;
+    if (d.ghost) {
+      d.ghost.remove();
+      const target = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-square]');
+      if (target && target.dataset.square !== d.from) attempt(d.from, target.dataset.square).then(ok => { if (!ok) { selected = null; draw(); } });
+      else draw();
+      return;
+    }
+    tap(d.from);
+  };
+  root.onpointercancel = () => { drag?.ghost?.remove(); drag = null; draw(); };
+  root.onclick = e => { const b = e.target.closest('[data-square]'); if (b && e.detail === 0) tap(b.dataset.square); };
+  root.onkeydown = e => {
+    const delta = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, 1], ArrowDown: [0, -1] }[e.key];
+    const b = e.target.closest('[data-square]');
+    if (!delta || !b) return;
+    e.preventDefault(); e.stopPropagation();
+    const sign = o.flipped ? -1 : 1;
+    const f = FILES.indexOf(b.dataset.square[0]) + delta[0] * sign, r = Number(b.dataset.square[1]) + delta[1] * sign;
+    if (f < 0 || f > 7 || r < 1 || r > 8) return;
+    const next = root.querySelector(`[data-square="${FILES[f]}${r}"]`);
+    root.querySelectorAll('[data-square]').forEach(x => { x.tabIndex = -1; });
+    next.tabIndex = 0; next.focus();
+  };
+  draw();
+  return {
+    update(next) { Object.assign(o, next); if ('fen' in next) selected = null; draw(); },
+    get fen() { return o.fen; },
+  };
+}
+
+function choosePromotion(color) {
+  return new Promise(resolve => {
+    const dialog = document.createElement('dialog');
+    dialog.className = 'promotion';
+    dialog.setAttribute('aria-label', 'Promote to');
+    dialog.innerHTML = `<p>Promote to</p><div>${['q', 'r', 'b', 'n'].map(t => `<button type="button" data-piece="${t}" aria-label="${NAMES[t]}"><img src="${pieceSrc(color, t)}" alt=""></button>`).join('')}</div>`;
+    document.body.append(dialog);
+    const finish = value => { dialog.close(); dialog.remove(); resolve(value); };
+    dialog.addEventListener('click', e => { const b = e.target.closest('[data-piece]'); if (b) finish(b.dataset.piece); else if (e.target === dialog) finish(''); });
+    dialog.addEventListener('cancel', e => { e.preventDefault(); finish(''); });
+    dialog.showModal();
+  });
+}
+
+/** Static SVG thumbnail of a position (for lists). */
+export function miniBoard(fen, { flipped = false, arrows = [] } = {}) {
+  const chess = new Chess(fen);
+  let cells = '';
+  chess.board().forEach((row, r) => row.forEach((p, f) => {
+    const x = flipped ? 7 - f : f, y = flipped ? 7 - r : r;
+    cells += `<rect x="${x}" y="${y}" width="1" height="1" class="${(r + f) % 2 ? 'd' : 'l'}"/>`;
+    if (p) cells += `<image href="${pieceSrc(p.color, p.type)}" x="${x}" y="${y}" width="1" height="1"/>`;
+  }));
+  return `<svg class="mini-board" viewBox="0 0 8 8" role="img" aria-label="Position thumbnail">${cells}${arrowSvg(arrows, flipped)}</svg>`;
+}
