@@ -239,7 +239,13 @@ label small { color: var(--faint); font-weight: 400; }
 .eval small { color: var(--faint); }
 .theory-row { display: grid; grid-template-columns: 64px 1fr auto; align-items: center; gap: 10px; font-size: 14px; }
 .theory-row small { color: var(--faint); font-variant-numeric: tabular-nums; }
-.wdl { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: var(--line-2); }
+.wdl { display: flex; height: 22px; border-radius: 4px; overflow: hidden; background: var(--line-2); }
+.wdl i { display:flex; align-items:center; justify-content:center; font-style:normal; font-size:11px; font-variant-numeric:tabular-nums; min-width:0; }
+.wdl .w { color:#222; } .wdl .d { color:#111; } .wdl .b { color:#fff; }
+.wdl-detail { min-width:0; } .wdl-detail > small { display:block; font-size:11px; margin-top:3px; }
+.engine-lines { padding-left:22px; margin:0; } .engine-lines li { padding:10px 0; border-bottom:1px solid var(--line); }
+.pv { overflow-wrap:anywhere; line-height:1.8; font-variant-numeric:tabular-nums; margin:5px 0 0; }
+.help { border-bottom:1px solid var(--line); padding-bottom:16px; } .help summary { cursor:pointer; font-weight:600; } .help p { color:var(--muted); font-size:14px; line-height:1.6; }
 .wdl .w { background: #f4f4f1; border: 1px solid var(--line); } .wdl .d { background: var(--faint); } .wdl .b { background: #2a2f38; }
 .answer-line { display: flex; align-items: center; gap: 10px; font-size: 16px; }
 .answer-line .icon.ok { color: var(--moss); width: 26px; height: 26px; } .answer-line .icon.no { color: var(--ember); width: 26px; height: 26px; }

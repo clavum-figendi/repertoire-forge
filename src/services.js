@@ -4,9 +4,9 @@ const BASE = import.meta.env?.BASE_URL || './';
 const ENGINE = 'engine/stockfish-17.1-lite-single-03e3232.js';
 export function parseInfo(line) {
   const depth = /\bdepth (\d+)/.exec(line), score = /\bscore (cp|mate) (-?\d+)/.exec(line);
-  if (!depth || !score || /\bmultipv ([2-9]|[1-9]\d+)/.test(line)) return null;
-  const n = Number(score[2]);
-  return { depth: Number(depth[1]), scoreCp: score[1] === 'cp' ? n : Math.sign(n || -1) * (100000 - Math.abs(n)), ...(score[1] === 'mate' ? {mate:n} : {}), pv: (/\bpv (.+)$/.exec(line)?.[1] || '').trim().split(/\s+/).filter(Boolean), source:'stockfish' };
+  if (!depth || !score || /\b(upperbound|lowerbound)\b/.test(line)) return null;
+  const n = Number(score[2]), multipv = Number(/\bmultipv (\d+)/.exec(line)?.[1] || 1);
+  return { multipv, depth: Number(depth[1]), scoreCp: score[1] === 'cp' ? n : Math.sign(n || -1) * (100000 - Math.abs(n)), ...(score[1] === 'mate' ? {mate:n} : {}), pv: (/\bpv (.+)$/.exec(line)?.[1] || '').trim().split(/\s+/).filter(Boolean), source:'stockfish' };
 }
 
 export async function createEngine(onStatus = () => {}) {
@@ -23,7 +23,13 @@ export async function createEngine(onStatus = () => {}) {
   }
   worker.onmessage = ({data}) => {
     for (const line of String(data).split('\n')) {
-      if (current) { const info = parseInfo(line); if (info && !/\b(upperbound|lowerbound)\b/.test(line)) current.info = info; }
+      if (current) {
+        const info = parseInfo(line);
+        if (info && info.multipv >= 1 && info.multipv <= current.multiPV) {
+          const previous = current.lines.get(info.multipv);
+          if (!previous || info.depth >= previous.depth) current.lines.set(info.multipv, info);
+        }
+      }
       for (const waiter of [...waiters]) waiter(line);
     }
   };
@@ -46,16 +52,29 @@ export async function createEngine(onStatus = () => {}) {
         if (chess.isCheckmate()) return {bestMove:null, scoreCp:-100000,mate:0,depth:0,pv:[],source:'stockfish'};
         if (chess.isStalemate()) return {bestMove:null,scoreCp:0,depth:0,pv:[],source:'stockfish'};
         const depth = Math.max(1, Math.min(24, Math.round(Number(settings.depth) || 14)));
-        current = {info:null};
+        const multiPV = Math.max(1, Math.min(5, Math.round(Number(settings.multiPV) || 1)));
+        current = {lines:new Map(), multiPV};
         const done = waitFor(line => line.startsWith('bestmove '), 180000);
+        worker.postMessage('setoption name MultiPV value ' + multiPV);
         worker.postMessage('position fen ' + fen);
         worker.postMessage('go depth ' + depth);
         try {
-          const line = await done, info = current.info;
+          const line = await done, info = current.lines.get(1);
           if (!info) throw new Error('Stockfish returned no scored principal variation');
           const bestMove = line.split(/\s+/)[1];
           if (!chess.moves({verbose:true}).some(m => m.from+m.to+(m.promotion || '') === bestMove)) throw new Error('Engine returned an illegal move');
-          return {...info,bestMove};
+          if (info.pv[0] !== bestMove) throw new Error('Stockfish principal variation does not match final bestmove');
+          const variations = [...current.lines.values()].sort((a,b) => a.multipv-b.multipv).map(variation => {
+            const board = new Chess(fen);
+            if (!variation.pv.length) throw new Error('Stockfish returned an empty principal variation');
+            for (const move of variation.pv) {
+              try {
+                if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(move) || !board.move({from:move.slice(0,2),to:move.slice(2,4),promotion:move[4]})) throw new Error('Invalid UCI move');
+              } catch { throw new Error('Stockfish returned an illegal principal variation'); }
+            }
+            return {...variation,bestMove:variation.pv[0]};
+          });
+          return {...info,bestMove,variations};
         } catch(e) { close(); throw e; } finally {current=null;}
       };
       const result = serial.then(task); serial = result.catch(() => {}); return result;

@@ -1,3 +1,4 @@
+import {wdlPercentages,variationText} from './analysis-display.js';
 import { Chess } from 'chess.js';
 import { positionKey, importPgn, backsolve, reviewCard, exportPgn, addMove } from './core.js';
 import { createEngine, getTheory, fetchGames } from './services.js';
@@ -317,13 +318,22 @@ function insightMarkup() {
   if (!data) return '<p class="fine">Stockfish, the Lichess opening explorer and Maia run on demand.</p>';
   const fen = currentFen(), out = [];
   const a = data.analysis;
-  if (a) out.push(`<div class="eval"><strong>${a.mate !== undefined ? `#${esc(a.mate)}` : esc(((a.scoreCp ?? 0) / 100).toFixed(2))}</strong><span>Stockfish depth ${esc(a.depth)} · best <b>${esc(sanOf(fen, a.bestMove || ''))}</b><small>for the side to move</small></span></div>`);
+  if (a) {
+    const lines = a.variations?.length ? a.variations : [a];
+    out.push(`<p><b>Stockfish · ${lines.length} candidate${lines.length === 1 ? '' : 's'}</b><small> Scores favour the side to move; +1.00 = one pawn. Lines are engine predictions, not forced play.</small></p><ol class="engine-lines">${lines.map(v => `<li><div class="eval"><strong>${v.mate !== undefined ? `#${esc(v.mate)}` : esc(((v.scoreCp ?? 0) / 100).toFixed(2))}</strong><span><b>${esc(sanOf(fen, v.bestMove || v.pv?.[0] || ''))}</b><small>depth ${esc(v.depth)}</small></span></div><p class="pv">${esc(variationText(fen, v.pv))}</p></li>`).join('')}</ol>`);
+  }
   const t = data.theory;
   if (t) {
     if (t.userBook) out.push(`<p><b>Your book</b> · ${esc(t.total)} observations</p>${t.moves.map(m => `<div class="theory-row"><b>${esc(m.san)}</b><span>${esc(m.count)}×</span></div>`).join('') || '<p class="muted">Not in your book.</p>'}`);
     else {
       const total = (t.white || 0) + (t.draws || 0) + (t.black || 0);
-      out.push(`<p><b>${esc(t.source === 'masters' ? 'Masters' : t.source === 'lichess' ? 'Lichess 2200+' : t.source)}</b> · ${esc(total.toLocaleString())} games</p>${(t.moves || []).slice(0, 8).map(m => { const n = m.white + m.draws + m.black || 1; return `<div class="theory-row"><b>${esc(m.san || m.uci)}</b><span class="wdl" title="${esc(m.white)} white / ${esc(m.draws)} draws / ${esc(m.black)} black"><i class="w" style="width:${(100 * m.white / n).toFixed(0)}%"></i><i class="d" style="width:${(100 * m.draws / n).toFixed(0)}%"></i><i class="b" style="width:${(100 * m.black / n).toFixed(0)}%"></i></span><small>${esc(n.toLocaleString())}</small></div>`; }).join('') || '<p class="muted">No games: out of theory in this database.</p>'}`);
+      out.push(`<p><b>${esc(t.source === 'masters' ? 'Masters' : t.source === 'lichess' ? 'Lichess 2200+' : t.source)}</b> · ${esc(total.toLocaleString())} games</p><p class="fine">White wins / draws / Black wins · played = share of games from this position.</p>${(t.moves || []).slice(0, 30).map(m => {
+        const n = m.white + m.draws + m.black;
+        const percentages = wdlPercentages(m);
+        const label = `${percentages[0]}% White wins / ${percentages[1]}% draws / ${percentages[2]}% Black wins`;
+        return `<div class="theory-row"><b>${esc(m.san || m.uci)}</b><div class="wdl-detail"><span class="wdl" role="img" aria-label="${esc(label)}" title="${esc(label)}">${percentages.map((pct,i) => `<i class="${['w','d','b'][i]}" style="width:${pct}%">${pct >= 12 ? pct+'%' : ''}</i>`).join('')}</span><small>${percentages.join('% / ')}%</small></div><small>${esc(n.toLocaleString())}<br>${total ? (100*n/total).toFixed(0) : 0}% played</small></div>`;
+      }).join('') || '<p class="muted">No games: out of theory in this database.</p>'}`);
+
     }
   }
   if (data.maia) out.push(`<p><b>Maia-2 · ${esc(data.maiaRating || MAIA_RATING)}</b> predicts</p>${data.maia.slice(0, 5).map(m => `<div class="theory-row"><b>${esc(sanOf(fen, m.uci))}</b><span>${(100 * m.probability).toFixed(1)}%</span></div>`).join('')}`);
@@ -436,6 +446,14 @@ function dialogs() {
   <dialog id="settings-dialog" class="sheet" aria-label="Settings"><form id="settings-form" method="dialog">
     <header><h2>Settings</h2><button type="button" class="ghost-icon" data-action="close-dialog" aria-label="Close">${icon('x')}</button></header>
     <div class="sheet-body">
+      <details class="help"><summary>Help &amp; getting started</summary>
+        <h3>Build your repertoire</h3><p>Import PGNs or fetch games by username on Home. Set your username and training colour here, then analyse your games. Sound moves you played become recall cards. The first mistake in each line is kept with its immediate refutation; later moves are pruned. Transpositions share a position.</p>
+        <h3>Browse and analyse</h3><p>Repertoire lets you follow and extend lines. Under Look deeper, Stockfish shows three candidate moves with scores, reached depth and continuations up to eight full moves. Increase Stockfish depth here for deeper searches; this takes longer. Scores are from the side-to-move perspective, in pawns; # means mate. Lines are predictions, not guaranteed replies.</p>
+        <p>Opening database bars show White wins / draws / Black wins, always in that order, plus game counts and move popularity, like Lichess. These are historical outcomes, not engine win probabilities. The selected Masters, Lichess or custom PGN book supplies the reference. Maia predicts likely human moves, not optimal play.</p>
+        <h3>Train and review</h3><p>Train asks you to play the remembered move. Reveal or try your answer, then grade recall for spaced repetition. Line drills play through the repertoire and stop at exhaustion or a mistake/refutation. Leaks groups mistakes and missed punishments from your games.</p>
+        <h3>Cloud processing</h3><p>On-device processing is the default. Optional Cloudflare processing sends your public Lichess username and settings to the hosted backend; keep the tab open, or resume the job later in the same tab. It uses bounded, node-limited Stockfish analysis and currently skips no opening theory. Direct Chess.com fetching uses on-device or the native CLI. Free quotas still apply. Restore the downloaded JSON here, then delete the cloud job when finished.</p>
+        <h3>Backups and privacy</h3><p>Your local repertoire and progress live in this browser/device, not an account. Export JSON regularly and restore it to transfer between web and Android. PGN exports lines; Anki and CSV export cards. Importing or syncing more games grows your repertoire; cached analysis can be reused. Clearing site data deletes local work. Cancel preserves the previous repertoire; browser capacity stops keep completed imports.</p>
+      </details>
       <section><h3>You</h3>
         <label>Your username<input name="username" maxlength="40" value="${esc(s.username)}" placeholder="Name as it appears in your PGNs"><small>Only your moves become repertoire; the other side’s moves become replies to prepare for.</small></label>
         <label>Train<select name="trainSide">${[['both', 'Both colours'], ['white', 'White only'], ['black', 'Black only']].map(([k, l]) => `<option value="${k}" ${s.trainSide === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
@@ -707,7 +725,7 @@ async function inspect(kind) {
   const fen = currentFen(), key = currentKey();
   await task(kind === 'evaluate' ? 'Stockfish' : 'Opening database', async signal => {
     const result = { ...(state.inspection?.key === key ? state.inspection : { key }) };
-    if (kind === 'evaluate') { const e = await engine(signal); result.analysis = await e.evaluate(fen, state.settings); }
+    if (kind === 'evaluate') { const e = await engine(signal); result.analysis = await e.evaluate(fen, {...state.settings, multiPV:3}); }
     else if (state.source === 'book') { if (!state.book) throw new Error('Theory unavailable: no book loaded.'); const node = state.book.nodes[key]; result.theory = { userBook: true, total: node?.edges.reduce((s, e) => s + e.count, 0) || 0, moves: node?.edges || [] }; }
     else { if (state.source === 'none') throw new Error('No opening reference selected. Choose one in Settings.'); result.theory = await reference(fen, state.source, signal); }
     if (!signal.aborted) state.inspection = result;
