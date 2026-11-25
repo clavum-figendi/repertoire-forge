@@ -1,3 +1,11 @@
+import { cleanDismissals, recallCards, mistakePosition, buildContextIndex, selectMistakes, archiveOptions } from './repertoire-management.js';
+const dismissalPositions = data => {
+  const mistakes = new Map(cleanMistakes(data.mistakes).map(m => [m.id,m]));
+  return Object.fromEntries(cleanDismissals(data.dismissed).map(id => {
+    const saved = data.dismissedPositions?.[id];
+    return [id, typeof saved === 'string' && saved.length <= 256 ? saved : mistakes.has(id) ? mistakePosition(mistakes.get(id)) : null];
+  }).filter(([,key]) => key));
+};
 import {wdlPercentages,variationText} from './analysis-display.js';
 import { Chess } from 'chess.js';
 import { positionKey, importPgn, backsolve, reviewCard, exportPgn, addMove } from './core.js';
@@ -20,11 +28,12 @@ function blankGraph() { const key = positionKey(START_FEN); return { version: 1,
 
 const state = {
   view: 'home', graph: blankGraph(), sourceGraph: null, cards: [], mistakes: [], book: null, settings: { ...DEFAULTS }, source: 'masters', draft: '',
+  dismissed: [], dismissedPositions: {}, showDismissed: false, leakSort: 'cost', leakSearch: '', leakLimit: 100,
   profile: null, analysisCache: {}, theoryCache: {}, reviewLog: [], grownAt: 0, grownGames: 0,
   side: 'w', path: [], inspection: null, leaksTab: 'you',
   trainMode: 'review', reviewId: null, answer: null, session: { done: 0, right: 0 }, drill: null, drillSide: 'w',
   busy: false, task: '', controller: null, engine: null, progress: null, notice: '', error: '', storageError: '',
-  cloudJob: null, maiaAllowed: false, archive: null,
+  cloudJob: null, maiaAllowed: false, archive: null, autoAnalyseRemote: true, autoAnalysePgn: false,
 };
 let db, board = null;
 
@@ -32,7 +41,7 @@ let db, board = null;
 const openStore = () => new Promise((resolve, reject) => { const req = indexedDB.open('repertoire-forge', 1); req.onupgradeneeded = () => req.result.createObjectStore('state'); req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
 function snapshot(overrides = {}) {
   return { draft: state.draft, graph: state.graph, sourceGraph: state.sourceGraph, cards: state.cards, mistakes: state.mistakes, book: state.book, settings: state.settings, source: state.source,
-    profile: state.profile, analysisCache: state.analysisCache, theoryCache: state.theoryCache, reviewLog: state.reviewLog.slice(-5000), grownAt: state.grownAt, grownGames: state.grownGames, ...overrides };
+    dismissed: state.dismissed, dismissedPositions: state.dismissedPositions, archive: state.archive, profile: state.profile, analysisCache: state.analysisCache, theoryCache: state.theoryCache, reviewLog: state.reviewLog.slice(-5000), grownAt: state.grownAt, grownGames: state.grownGames, ...overrides };
 }
 async function persist(overrides) {
   if (!db) throw new Error('IndexedDB is unavailable');
@@ -44,7 +53,8 @@ async function save() { try { await persist(); state.storageError = ''; } catch 
 // ---------- derived data ----------
 const sanOf = (fen, uci) => { try { return new Chess(fen).move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] }).san; } catch { return uci; } };
 const you = () => state.settings.username || state.profile?.username || '';
-const queue = () => trainingQueue(state.cards, { newPerDay: state.settings.newPerDay, introducedToday: state.reviewLog.filter(e => e.fresh && dayKey(e.t) === dayKey()).length });
+const activeCards = () => recallCards(state.cards, state.mistakes, state.dismissed, state.dismissedPositions);
+const queue = () => trainingQueue(activeCards(), { newPerDay: state.settings.newPerDay, introducedToday: state.reviewLog.filter(e => e.fresh && dayKey(e.t) === dayKey()).length });
 const cardFor = key => state.cards.find(c => c.id === key);
 const mistakeMap = () => new Map(state.mistakes.map(m => [m.id, m]));
 const rootFen = () => state.graph.nodes[state.graph.root]?.fen || START_FEN;
@@ -126,6 +136,7 @@ function render() {
       <div class="rail-foot">
         ${state.profile ? `<div class="who" title="${esc(state.profile.platform === 'lichess' ? 'Lichess' : 'Chess.com')}"><span class="avatar">${esc(state.profile.username[0].toUpperCase())}</span><span>${esc(state.profile.username)}</span></div>` : ''}
         <button type="button" class="ghost-icon" data-action="settings" aria-label="Settings">${icon('gear')}</button>
+        <button type="button" class="link reset-link" data-action="reset" ${state.busy ? 'disabled' : ''}>Reset workspace</button>
       </div>
     </aside>
     <main id="main" data-page="${state.view}">
@@ -210,7 +221,9 @@ function connectForm(compact = false) {
     </div>
     <div class="connect-row"><label class="sr-only" for="connect-user">Username</label><input id="connect-user" name="username" autocomplete="off" maxlength="30" placeholder="Your username" value="${esc(p.username || '')}" required ${state.busy ? 'disabled' : ''}>
     <button type="submit" class="button primary" ${state.busy ? 'disabled' : ''}>${icon('download')}Import games</button></div>
-    <p class="fine">Public games only, no password. Latest 300 games by default; filters live under Games.</p>
+    ${!compact ? `<label>Game history<select id="connect-history" name="history">${[['all','Everything'],['100','Latest 100'],['300','Latest 300'],['1000','Latest 1,000']].map(([v,l])=>`<option value="${v}" ${(state.archive?.history || 'all')===v?'selected':''}>${l}</option>`).join('')}</select></label>` : ''}
+    <label class="check"><input id="auto-analyse-remote" type="checkbox" ${state.autoAnalyseRemote ? 'checked' : ''}>Analyse after import</label>
+    <p class="fine">Public games only, no password. All history by default; date and speed filters live under Games. Sync rechecks your selected archive and skips duplicates, so older games are never skipped by a sync cursor.</p>
   </form>`;
 }
 function ago(t) {
@@ -226,9 +239,15 @@ function nextDue() {
 
 // ---------- Leaks ----------
 const contextCache = new Map();
+let indexedGraph, contextIndex;
+function contexts() {
+  if (indexedGraph !== state.graph || !contextCache.size) {
+    contextIndex = buildContextIndex(state.graph.lines || [], rootFen()); indexedGraph = state.graph; contextCache.set('indexed', true);
+  }
+  return contextIndex;
+}
 function context(key) {
-  if (!contextCache.has(key)) contextCache.set(key, contextOf(state.graph.lines || [], rootFen(), key));
-  return contextCache.get(key);
+  return contexts().get(key) || null;
 }
 function leakRow(m) {
   const ctx = context(m.key), mine = m.by === 'you';
@@ -245,27 +264,51 @@ function leakRow(m) {
   return `<li class="leak ${mine ? '' : 'slip'}">
     <button type="button" class="leak-board" data-open-key="${esc(mine ? m.key : childKey(m))}" aria-label="Open position">${thumb}</button>
     <div class="leak-text">
-      <p class="line">${line ? esc(line) : 'Start position'}</p>
+      <p class="fine">${esc(ctx?.opening || 'Opening context unavailable')} · ${esc(ctx?.variation || 'Variation unavailable')}</p>
+      <p class="line">${line ? esc(line) : ctx ? 'Start position' : 'Position context unavailable'}</p>
       ${mine
     ? `<p><span class="tag bad">${esc(m.san)}</span> played ${m.count}× · better <span class="tag good">${esc(m.bestSan)}</span></p>`
     : `<p>They played <span class="tag bad">${esc(m.san)}</span> ${m.count}×${m.replySan ? ` · punish with <span class="tag gold">${esc(m.replySan)}</span>` : ''}</p><p class="fine">${m.punished ? `Punished ${m.punished}` : ''}${m.punished && m.missed ? ' · ' : ''}${m.missed ? `<span class="miss">missed ${m.missed}</span>` : ''}</p>`}
     </div>
-    <div class="leak-side"><b class="loss">${mine ? '−' : '+'}${pawns}</b><small>pawns</small>${m.games[0] ? `<a href="${esc(m.games[0])}" target="_blank" rel="noopener" class="link">game</a>` : ''}<button type="button" class="link" data-practice="${esc(mine ? m.key : childKey(m))}">Practise</button></div>
+    <div class="leak-side"><b class="loss">${mine ? '−' : '+'}${pawns}</b><small>pawns</small>${m.games[0] ? `<a href="${esc(m.games[0])}" target="_blank" rel="noopener" class="link">game</a>` : ''}<button type="button" class="link" data-practice="${esc(mine ? m.key : childKey(m))}" ${state.dismissed.includes(m.id) ? 'disabled' : ''}>Practise</button><button type="button" class="link" data-dismiss-mistake="${esc(m.id)}">${state.dismissed.includes(m.id) ? 'Reinstate' : 'Dismiss mistake'}</button></div>
   </li>`;
 }
 function childKey(m) { const c = new Chess(m.fen); c.move({ from: m.uci.slice(0, 2), to: m.uci.slice(2, 4), promotion: m.uci[4] }); return positionKey(c.fen()); }
+function orphanDismissals() {
+  const ids = new Set(state.mistakes.map(m => m.id));
+  return state.dismissed.filter(id => !ids.has(id)).map(id => {
+    const key = state.dismissedPositions[id];
+    const node = key && (state.graph.nodes[key] || state.sourceGraph?.nodes[key]);
+    const ctx = key ? contexts().get(key) : null;
+    return { id, key, fen: node?.fen || null, opening: ctx?.opening || 'Opening context unavailable', line: ctx ? moveText(ctx.sans, ctx.start) : '' };
+  });
+}
+function orphanRow(o) {
+  const thumb = o.fen ? miniBoard(o.fen, { flipped: o.fen.split(' ')[1] === 'b' }) : '';
+  return `<li class="leak dismissed-orphan">
+    ${o.key ? `<button type="button" class="leak-board" data-open-key="${esc(o.key)}" aria-label="Open position">${thumb}</button>` : '<div class="leak-board"></div>'}
+    <div class="leak-text"><p class="fine">${esc(o.opening)}</p><p class="line">${o.line ? esc(o.line) : 'Dismissed position'}</p><p class="fine">This mistake is no longer in your current analysis, but its recall card stays hidden until you reinstate it.</p></div>
+    <div class="leak-side"><button type="button" class="link" data-reinstate-dismissed="${esc(o.id)}">Reinstate dismissed position</button></div>
+  </li>`;
+}
 function viewLeaks() {
-  const mine = state.mistakes.filter(m => m.by === 'you'), theirs = state.mistakes.filter(m => m.by === 'opponent');
-  const list = state.leaksTab === 'you' ? mine : theirs;
+  const visible = state.mistakes.filter(m => state.showDismissed || !state.dismissed.includes(m.id));
+  const mine = visible.filter(m => m.by === 'you'), theirs = visible.filter(m => m.by === 'opponent');
+  const list = selectMistakes(state.leaksTab === 'you' ? mine : theirs, contexts(), {sort:state.leakSort, search:state.leakSearch});
+  const orphans = state.showDismissed ? orphanDismissals() : [];
   const lost = mine.reduce((n, m) => n + m.count * Math.min(m.loss, 1000), 0) / 100;
   return `
     <header class="page-head"><div><h1>Leaks</h1><p class="sub">${mine.length ? `${plural(mine.length, 'mistake')} cost you about ${plural(Math.max(1, Math.round(lost)), 'pawn')} across your games.` : 'Where your games turn: your first mistakes, and the ones your opponents make.'}</p></div></header>
+    <label class="check"><input id="show-dismissed" type="checkbox" ${state.showDismissed ? 'checked' : ''}>Show dismissed</label><p class="fine">Dismissal hides recall cards at this position, not repertoire moves or line drills. Reinstate anytime.</p>
+    <div class="leak-controls"><label>Search mistakes<input id="leak-search" type="search" value="${esc(state.leakSearch)}" placeholder="Opening, variation or move…"></label><label>Sort mistakes<select id="leak-sort">${[['cost','Total cost (loss × frequency)'],['frequency','Frequency'],['opening','Opening / ECO'],['variation','Variation']].map(([v,l])=>`<option value="${v}" ${state.leakSort===v?'selected':''}>${l}</option>`).join('')}</select></label></div>
+    <p class="fine">Opening and variation tags come from PGNs; otherwise a move prefix is shown. Transpositions use their first imported context.</p>
     <div class="tabs" role="tablist">
       <button type="button" role="tab" data-leaks-tab="you" aria-selected="${state.leaksTab === 'you'}">Your mistakes <em>${mine.length}</em></button>
       <button type="button" role="tab" data-leaks-tab="opponent" aria-selected="${state.leaksTab === 'opponent'}">Opponents’ slips <em>${theirs.length}</em></button>
     </div>
-    ${list.length ? `<ul class="leak-list">${list.slice(0, 120).map(leakRow).join('')}</ul>${list.length > 120 ? `<p class="muted">Showing the 120 most costly.</p>` : ''}`
-    : `<div class="empty">${icon('leaks', 'big')}<h2>${state.cards.length ? 'Nothing here' : 'No analysis yet'}</h2><p>${state.cards.length ? (state.leaksTab === 'you' ? 'No mistakes above your threshold. Raise the depth or lower the threshold in Settings to dig deeper.' : 'No opponent mistakes found yet.') : 'Analyse your games and every first mistake shows up here, most costly first.'}</p>${state.cards.length ? '' : `<button type="button" class="button primary" data-view="home">Go to Home</button>`}</div>`}`;
+    ${list.length ? `<ul class="leak-list">${list.slice(0, state.leakLimit).map(leakRow).join('')}</ul><div class="row-between"><p class="fine">Showing ${Math.min(state.leakLimit,list.length)} of ${list.length}</p>${list.length > state.leakLimit ? '<button type="button" class="button" data-action="more-leaks">Show 100 more</button>' : ''}</div>`
+    : `<div class="empty">${icon('leaks', 'big')}<h2>${state.cards.length ? 'Nothing here' : 'No analysis yet'}</h2><p>${state.cards.length ? (state.leaksTab === 'you' ? 'No mistakes above your threshold. Raise the depth or lower the threshold in Settings to dig deeper.' : 'No opponent mistakes found yet.') : 'Analyse your games and every first mistake shows up here, most costly first.'}</p>${state.cards.length ? '' : `<button type="button" class="button primary" data-view="home">Go to Home</button>`}</div>`}
+    ${orphans.length ? `<section class="card orphan-card"><h2>Dismissed positions no longer in your analysis</h2><p class="fine">Reinstating restores their recall cards to training.</p><ul class="leak-list">${orphans.map(orphanRow).join('')}</ul></section>` : ''}`;
 }
 
 // ---------- Repertoire explorer ----------
@@ -341,7 +384,7 @@ function insightMarkup() {
 }
 
 // ---------- Train ----------
-function currentReview() { return state.cards.find(c => c.id === state.reviewId) || queue()[0] || null; }
+function currentReview() { return activeCards().find(c => c.id === state.reviewId) || queue()[0] || null; }
 function viewTrain() {
   return `
     <header class="page-head"><div><h1>Train</h1><p class="sub">${state.trainMode === 'review' ? 'Find your repertoire move. Mistakes and punishments come first.' : 'Play your lines against the replies you actually face.'}</p></div>
@@ -398,7 +441,7 @@ function viewGames() {
   const games = [], byGame = new Map((state.graph.lines || []).filter(l => l.game !== undefined).map(l => [l.game, l]));
   for (const line of source.lines || []) if (line.game !== undefined && !games.some(g => g.game === line.game)) games.push(line);
   const recent = games.slice(-60).reverse();
-  const a = state.archive || { history: '300', minMoves: 0, timeControls: ['bullet', 'blitz', 'rapid', 'classical'], from: '', to: '' };
+  const a = archiveOptions(state.archive);
   const speeds = [['bullet', 'Bullet'], ['blitz', 'Blitz'], ['rapid', 'Rapid'], ['classical', 'Classical']];
   return `
     <header class="page-head"><div><h1>Games</h1><p class="sub">${source.games} imported${state.profile ? ` · ${esc(state.profile.platform === 'lichess' ? 'Lichess' : 'Chess.com')} ${esc(state.profile.username)}` : ''}</p></div></header>
@@ -422,7 +465,9 @@ function viewGames() {
         <h2>Paste or upload PGN</h2>
         <label class="sr-only" for="pgn">PGN</label>
         <textarea id="pgn" placeholder="[Event &quot;…&quot;]&#10;1. e4 e5 2. Nf3 …" ${state.busy ? 'disabled' : ''}>${esc(state.draft)}</textarea>
-        <div class="row"><button type="button" class="button primary" data-action="import" ${state.busy ? 'disabled' : ''}>Add games</button><label class="button" for="pgn-file">${icon('upload')}Upload file<input id="pgn-file" type="file" accept=".pgn,.txt" class="sr-only" ${state.busy ? 'disabled' : ''}></label>${!source.games ? '<button type="button" class="link" data-action="sample">Sample games</button>' : ''}</div>
+        <p class="fine">Appends to your existing games without replacing your workspace. Choose multiple PGNs, up to 10 MB each; duplicates are skipped. Your primary username stays unchanged (Settings → Train: both colours).</p>
+        <div class="row"><button type="button" class="button primary" data-action="import" ${state.busy ? 'disabled' : ''}>Add games</button><label class="button" for="pgn-file">${icon('upload')}Upload PGNs<input id="pgn-file" type="file" accept=".pgn,.txt" multiple class="sr-only" ${state.busy ? 'disabled' : ''}></label>${!source.games ? '<button type="button" class="link" data-action="sample">Sample games</button>' : ''}</div>
+        <label class="check"><input id="auto-analyse-pgn" type="checkbox" ${state.autoAnalysePgn ? 'checked' : ''}>Analyse after adding PGNs</label>
       </section>
     </div>
     <section class="card">
@@ -579,13 +624,14 @@ function startDrillSession() {
   if (!d.outcome && d.turn !== d.side) setTimeout(() => { const reply = chooseDrillReply(drillChoices(d)); if (reply && state.drill === d) { state.drill = advanceDrill(d, reply); render(); } }, 380);
 }
 
-async function importText(text, isBook = false) {
-  if (state.busy) return;
+async function importText(text, isBook = false, duringTask = false) {
+  if (state.busy && !duringTask) return;
   try {
+    if (new TextEncoder().encode(text).byteLength > 10 * 1024 * 1024) throw new Error('PGN limit is 10 MB per file. Split the file first.');
     if (isBook && state.book && !confirm('Replace your existing reference book?')) return;
     const before = state.sourceGraph || state.graph;
     const result = importPgn(text, isBook ? undefined : before, { deduplicate: !isBook });
-    if (result.games <= (isBook ? 0 : before.games)) throw new Error(`No valid new games found. ${result.warnings?.at(-1) || 'Check the PGN notation.'}`);
+    if (result.games <= (isBook ? 0 : before.games)) { if (!isBook && !result.warnings?.length) { notify('No new games: duplicates skipped.'); return false; } throw new Error(`No valid new games found. ${result.warnings?.at(-1) || 'Check the PGN notation.'}`); }
     if (isBook) state.book = result;
     let identity = '';
     if (!isBook) { state.sourceGraph = result; state.graph = state.cards.length ? state.graph : result; identity = adoptIdentity(result); }
@@ -593,6 +639,7 @@ async function importText(text, isBook = false) {
     contextCache.clear();
     await save(); render();
     notify(isBook ? `Book loaded: ${plural(result.games, 'game')}.` : `Added ${plural(result.games - before.games, 'game')}.${result.warnings?.length ? ` ${result.warnings.length} skipped.` : ''}${identity} Analyse them to grow your repertoire.`);
+    return true;
   } catch (e) { notify(`Import failed: ${e.message}`, true); }
 }
 function adoptIdentity(graph) {
@@ -655,14 +702,15 @@ async function grow() {
 }
 async function importRemote({ platform, username }, sync = false) {
   const form = $('#archive-form'), data = form ? new FormData(form) : null;
-  const history = data?.get('history') || state.archive?.history || '300';
+  const history = data?.get('history') || $('#connect-history')?.value || state.archive?.history || 'all';
   const maxGames = history === 'all' ? Infinity : Number(history);
   const minMoves = Number(data?.get('minMoves') ?? state.archive?.minMoves ?? 0);
   const timeControls = data ? data.getAll('speed') : state.archive?.timeControls || ['bullet', 'blitz', 'rapid', 'classical'];
   const dates = data ? ['from', 'to'].map(k => data.get(k) || '') : [state.archive?.from || '', state.archive?.to || ''];
   let since = dates[0] ? Date.parse(dates[0] + 'T00:00:00Z') : undefined;
   const until = dates[1] ? Date.parse(dates[1] + 'T23:59:59.999Z') : undefined;
-  if (sync && state.profile?.lastSync) since = Math.max(since || 0, state.profile.lastSync - 86400000);
+  // Always replay the selected history with deduplication. A timestamp cursor loses old
+  // games after a limited, filtered or capacity-stopped import.
   if (!/^[\w-]{1,30}$/.test(username) || !timeControls.length || since > until) return notify('Enter a valid username, choose at least one time control and check the dates.', true);
   if (data?.get('processing') === 'cloud') {
     if (platform === 'chesscom') return notify('Cloud processing currently fetches Lichess only. For Chess.com use the native tool or upload a PGN.', true);
@@ -689,7 +737,7 @@ async function importRemote({ platform, username }, sync = false) {
     }
     await save();
   });
-  if (added && !state.busy) await grow();
+  if (added && !state.busy && state.autoAnalyseRemote) await grow();
 }
 function finishImport(graph, added, platform, username) {
   state.profile = { platform, username, lastSync: Date.now() };
@@ -751,7 +799,7 @@ async function restore(file) {
     const cards = validateCards(data.cards);
     const settings = boundedSettings({ ...DEFAULTS, ...(data.settings || {}), cloudUrl: state.settings.cloudUrl });
     if (!confirm('Replace your games, repertoire and review progress with this backup?')) return;
-    Object.assign(state, { graph: data.graph, sourceGraph: data.sourceGraph || data.graph, cards, book: data.book || null, settings, mistakes: cleanMistakes(data.mistakes), profile: cleanProfile(data.profile),
+    Object.assign(state, { dismissed: cleanDismissals(data.dismissed), dismissedPositions: dismissalPositions(data), archive: data.archive ? archiveOptions(data.archive) : null, graph: data.graph, sourceGraph: data.sourceGraph || data.graph, cards, book: data.book || null, settings, mistakes: cleanMistakes(data.mistakes), profile: cleanProfile(data.profile),
       analysisCache: cleanCache(data.analysisCache), theoryCache: { masters: cleanTheory(data.theoryCache?.masters), lichess: cleanTheory(data.theoryCache?.lichess) },
       reviewLog: Array.isArray(data.reviewLog) ? data.reviewLog.filter(e => Number.isFinite(e?.t)).map(e => ({ t: e.t, fresh: Boolean(e.fresh), correct: Boolean(e.correct) })) : [], path: [], inspection: null,
       grownGames: Number.isInteger(data.grownGames) ? data.grownGames : cards.length ? (data.sourceGraph || data.graph).games : 0,
@@ -761,6 +809,22 @@ async function restore(file) {
 }
 
 function bind() {
+  if ($('#auto-analyse-remote')) $('#auto-analyse-remote').onchange = e => { state.autoAnalyseRemote=e.target.checked; };
+  if ($('#auto-analyse-pgn')) $('#auto-analyse-pgn').onchange = e => { state.autoAnalysePgn=e.target.checked; };
+  if ($('#leak-sort')) $('#leak-sort').onchange = e => { state.leakSort = e.target.value; state.leakLimit = 100; render(); };
+  if ($('#leak-search')) $('#leak-search').oninput = e => { const pos=e.target.selectionStart; state.leakSearch=e.target.value; state.leakLimit=100; render(); const input=$('#leak-search'); input.focus(); input.setSelectionRange(pos,pos); };
+  if ($('#show-dismissed')) $('#show-dismissed').onchange = e => { state.showDismissed = e.target.checked; render(); };
+  document.querySelectorAll('[data-dismiss-mistake]').forEach(b => { b.onclick = async () => {
+    const id = b.dataset.dismissMistake, m = state.mistakes.find(m => m.id === id);
+    if (state.dismissed.includes(id)) { state.dismissed = state.dismissed.filter(x => x !== id); delete state.dismissedPositions[id]; }
+    else { state.dismissed.push(id); state.dismissedPositions[id] = mistakePosition(m); }
+    state.reviewId = null; state.answer = null; await save(); render();
+  }; });
+  document.querySelectorAll('[data-reinstate-dismissed]').forEach(b => { b.onclick = async () => {
+    const id = b.dataset.reinstateDismissed;
+    state.dismissed = state.dismissed.filter(x => x !== id); delete state.dismissedPositions[id];
+    state.reviewId = null; state.answer = null; await save(); render();
+  }; });
   document.querySelectorAll('button[data-view]').forEach(b => { b.onclick = () => { state.view = b.dataset.view; state.answer = null; window.scrollTo?.(0, 0); render(); }; });
   document.querySelectorAll('[data-action]').forEach(b => { b.onclick = () => runAction(b.dataset.action); });
   document.querySelectorAll('[data-to]').forEach(b => { b.onclick = () => { state.path.push(b.dataset.to); state.inspection = null; render(); }; });
@@ -772,11 +836,18 @@ function bind() {
   document.querySelectorAll('[data-drill-side]').forEach(b => { b.onclick = () => { state.drillSide = b.dataset.drillSide; state.drill = null; render(); }; });
   document.querySelectorAll('[data-grade]').forEach(b => { b.onclick = () => grade(b.dataset.grade); });
   document.querySelectorAll('[data-open-key]').forEach(b => { b.onclick = () => openKey(b.dataset.openKey); });
-  document.querySelectorAll('[data-practice]').forEach(b => { b.onclick = () => { const card = cardFor(b.dataset.practice); if (!card) return notify('That position is not in your training set (the other colour may be excluded in Settings).', true); state.view = 'train'; state.trainMode = 'review'; state.reviewId = card.id; state.answer = null; render(); }; });
+  document.querySelectorAll('[data-practice]').forEach(b => { b.onclick = () => { const card = activeCards().find(c => c.id === b.dataset.practice); if (!card) return notify('That position is not in your training set (the other colour may be excluded in Settings).', true); state.view = 'train'; state.trainMode = 'review'; state.reviewId = card.id; state.answer = null; render(); }; });
   const connect = $('#connect-form');
   if (connect) connect.onsubmit = e => { e.preventDefault(); const d = new FormData(connect); importRemote({ platform: d.get('platform'), username: String(d.get('username')).trim() }); };
   if ($('#pgn')) $('#pgn').oninput = e => { state.draft = e.target.value; };
-  for (const [id, isBook] of [['pgn-file', false], ['book-file', true]]) if ($('#' + id)) $('#' + id).onchange = async e => { const f = e.target.files[0]; if (!f) return; if (f.size > 10 * 1024 * 1024) return notify('PGN limit is 10 MB. Split the file first.', true); await importText(await f.text(), isBook); };
+  for (const [id, isBook] of [['pgn-file', false], ['book-file', true]]) if ($('#' + id)) $('#' + id).onchange = async e => {
+    const files = [...e.target.files]; if (!files.length || state.busy) return;
+    let added=false;
+    await task(isBook ? 'Loading reference book' : 'Adding PGNs', async signal => {
+      for (const f of files) { signal.throwIfAborted(); if (f.size > 10*1024*1024) { notify(`${f.name}: PGN limit is 10 MB per file. Split it first.`,true); continue; } const text=await f.text(); signal.throwIfAborted(); added=await importText(text,isBook,true) || added; }
+    });
+    if (added && !isBook && state.autoAnalysePgn) await grow();
+  };
   if ($('#restore-file')) $('#restore-file').onchange = e => { if (e.target.files[0]) restore(e.target.files[0]); };
   const sf = $('#settings-form');
   if (sf) sf.onsubmit = async e => {
@@ -800,9 +871,10 @@ function openKey(key) {
 }
 async function runAction(action) {
   const actions = {
+    'more-leaks': () => { state.leakLimit += 100; render(); },
     settings: () => $('#settings-dialog').showModal(),
     'close-dialog': () => document.querySelectorAll('dialog[open]').forEach(d => d.close()),
-    sample: () => importText(SAMPLE), import: () => importText($('#pgn').value), grow, cancel: () => { state.controller?.abort(); state.engine?.close(); state.engine = null; updateProgress('Cancelling…'); },
+    sample: () => importText(SAMPLE), import: async () => { if (await importText($('#pgn').value) && state.autoAnalysePgn) await grow(); }, grow, cancel: () => { state.controller?.abort(); state.engine?.close(); state.engine = null; updateProgress('Cancelling…'); },
     sync: () => state.profile && importRemote(state.profile, true),
     'start-review': () => { state.view = 'train'; state.trainMode = 'review'; state.answer = null; state.reviewId = null; render(); },
     reveal: () => { const c = currentReview(); if (c) { state.reviewId = c.id; state.answer = { uci: null, san: '', correct: false, revealed: true }; render(); } },
@@ -819,13 +891,13 @@ async function runAction(action) {
     'resume-cloud': () => task('Cloud processing', signal => continueCloudJob(signal)),
     'delete-cloud': async () => { if (state.cloudJob) { const j = state.cloudJob; await cloudRequest(j.base, `/jobs/${j.id}`, { method: 'DELETE', token: j.token }); state.cloudJob = null; sessionStorage.removeItem('repertoire-cloud-job'); render(); } },
     'export-pgn': () => download('repertoire.pgn', exportPgn(state.graph), 'application/x-chess-pgn'),
-    'export-csv': () => download('repertoire-cards.csv', exportCsv(state.cards), 'text/csv'),
-    'export-anki': async () => { download('repertoire-forge.apkg', await exportAnki(state.cards), 'application/octet-stream'); notify('Anki deck downloaded.'); },
+    'export-csv': () => download('repertoire-cards.csv', exportCsv(activeCards()), 'text/csv'),
+    'export-anki': async () => { download('repertoire-forge.apkg', await exportAnki(activeCards()), 'application/octet-stream'); notify('Anki deck downloaded.'); },
     backup: () => download('repertoire-forge.json', JSON.stringify({ format: 'repertoire-forge', version: 1, createdAt: new Date().toISOString(), ...snapshot() }), 'application/json'),
     reset: async () => {
-      if (state.busy || !confirm('Delete all games, the repertoire and review progress? Download a backup first if you may want them back.')) return;
-      Object.assign(state, { graph: blankGraph(), sourceGraph: null, cards: [], mistakes: [], path: [], inspection: null, profile: null, analysisCache: {}, reviewLog: [], drill: null, view: 'home', grownGames: 0 });
-      contextCache.clear(); $('#settings-dialog')?.close(); await save(); render(); notify('Workspace cleared. Book and settings were kept.');
+      if (state.busy || !confirm('Reset local workspace? This deletes games, repertoire, username, profile, PGN draft, archive filters, dismissals and review progress. Engine settings, theme and reference book are kept. Download a backup first. Any cloud job stays on the server; delete it through Games → Filters and large archives → Delete cloud job.')) return;
+      Object.assign(state, { graph: blankGraph(), sourceGraph: null, cards: [], mistakes: [], path: [], inspection: null, profile: null, draft: '', archive: null, dismissed: [], dismissedPositions: {}, showDismissed: false, leakSearch: '', leakSort: 'cost', leakLimit: 100, analysisCache: {}, theoryCache: {}, reviewLog: [], reviewId: null, answer: null, session: {done:0,right:0}, drill: null, view: 'home', grownGames: 0, grownAt: 0, settings: {...state.settings,username:''} });
+      contextCache.clear(); $('#settings-dialog')?.close(); await save(); render(); notify('Local workspace cleared. Engine settings, theme and book kept. Cloud jobs are unchanged; delete through Games.');
     },
   };
   try { await actions[action]?.(); } catch (e) { notify(e.message, true); }
@@ -844,7 +916,7 @@ async function init() {
     const data = await new Promise((resolve, reject) => { const req = db.transaction('state').objectStore('state').get('workspace'); req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
     if (data) {
       validateGraph(data.graph); if (data.sourceGraph) validateGraph(data.sourceGraph); if (data.book) validateGraph(data.book);
-      Object.assign(state, { draft: data.draft || '', graph: data.graph, sourceGraph: data.sourceGraph || data.graph, cards: validateCards(data.cards || []), book: data.book || null,
+      Object.assign(state, { draft: data.draft || '', dismissed: cleanDismissals(data.dismissed), dismissedPositions: dismissalPositions(data), archive: data.archive ? archiveOptions(data.archive) : null, graph: data.graph, sourceGraph: data.sourceGraph || data.graph, cards: validateCards(data.cards || []), book: data.book || null,
         settings: boundedSettings({ ...DEFAULTS, ...data.settings }), source: ['masters', 'lichess', 'book', 'none'].includes(data.source) ? data.source : 'masters',
         mistakes: cleanMistakes(data.mistakes), profile: cleanProfile(data.profile), analysisCache: cleanCache(data.analysisCache),
         theoryCache: { masters: cleanTheory(data.theoryCache?.masters), lichess: cleanTheory(data.theoryCache?.lichess) },

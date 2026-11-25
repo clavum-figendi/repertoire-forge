@@ -148,6 +148,15 @@ function inWindow(time, options) {
 }
 
 function lichessPgn(game) {
+  const safe = value => String(value).slice(0,250).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, ' ');
+  const opening = game.opening && typeof game.opening.name === 'string' ? game.opening.name : '';
+  const eco = /^[A-E][0-9]{2}$/.test(game.opening?.eco || '') ? game.opening.eco : '';
+  if (typeof game.pgn === 'string') {
+    let tags = '';
+    if (opening && !/^\[Opening\s/m.test(game.pgn)) tags += `[Opening "${safe(opening)}"]\n`;
+    if (eco && !/^\[ECO\s/m.test(game.pgn)) tags += `[ECO "${eco}"]\n`;
+    game = {...game,pgn:tags+game.pgn};
+  }
   if (!/^[A-Za-z0-9]{8}$/.test(game.id || '')) throw new Error('Lichess game is missing a trustworthy 8-character game ID');
   if (typeof game.pgn === 'string' && game.pgn.trim()) {
     const site = `[Site "https://lichess.org/${game.id}"]`;
@@ -155,8 +164,9 @@ function lichessPgn(game) {
   }
   if (typeof game.moves !== 'string') throw new Error('Lichess game is missing PGN or moves');
   const result = game.winner === 'white' ? '1-0' : game.winner === 'black' ? '0-1' : '1/2-1/2';
-  const safe = value => String(value).replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, ' ');
   const headers = {Event:'Lichess public game', Site:`https://lichess.org/${game.id}`, White:game.players?.white?.user?.name || 'Anonymous', Black:game.players?.black?.user?.name || 'Anonymous', Result:result};
+  if (opening) headers.Opening = opening;
+  if (eco) headers.ECO = eco;
   if (Number.isFinite(game.createdAt)) headers.Date = new Date(game.createdAt).toISOString().slice(0,10).replaceAll('-', '.');
   return Object.entries(headers).map(([key,value]) => `[${key} "${safe(value)}"]`).join('\n') + '\n\n' + game.moves.split(/\s+/).map((move,i) => i % 2 === 0 ? `${i / 2 + 1}. ${move}` : move).join(' ') + ' ' + result;
 }
@@ -164,7 +174,7 @@ function lichessPgn(game) {
 async function* lichessGames(username, options) {
   const url = new URL('https://lichess.org/api/games/user/' + encodeURIComponent(username));
   // Never set max here: the provider limit would run before our length filter.
-  const params = {pgnInJson:true, moves:true, clocks:false, evals:false, opening:false, sort:'dateDesc', ongoing:false, finished:true, perfType:options.timeControls.join(',')};
+  const params = {pgnInJson:true, moves:true, clocks:false, evals:false, opening:true, sort:'dateDesc', ongoing:false, finished:true, perfType:options.timeControls.join(',')};
   for (const key of ['since', 'until']) if (options[key] !== undefined) params[key] = options[key];
   for (const [key,value] of Object.entries(params)) url.searchParams.set(key, String(value));
   for await (const game of ndjson(url, options.signal)) {

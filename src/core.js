@@ -48,7 +48,7 @@ function parseGame(tokens, headers) {
   }
   if (stack.length) throw new Error('Unclosed variation');
   lines.unshift(path);
-  return lines.filter(p => p.length).map((moves,index) => ({ root: positionKey(fen), fen, moves, white: headers.White || '', black: headers.Black || '', result: index===0 ? (headers.Result || tokens.findLast(t=>/^(1-0|0-1|1\/2-1\/2)$/.test(t)) || '*') : '*' }));
+  return lines.filter(p => p.length).map((moves,index) => ({ root: positionKey(fen), fen, moves, opening: (headers.Opening || '').slice(0, 250), variation: (headers.Variation || '').slice(0, 250), eco: /^[A-E][0-9]{2}$/.test(headers.ECO || '') ? headers.ECO : '', white: headers.White || '', black: headers.Black || '', result: index===0 ? (headers.Result || tokens.findLast(t=>/^(1-0|0-1|1\/2-1\/2)$/.test(t)) || '*') : '*' }));
 }
 const archiveIds = new WeakMap();
 function canonicalGameId(site) {

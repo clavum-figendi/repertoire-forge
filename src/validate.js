@@ -17,6 +17,8 @@ export function validateGraph(g) {
     if (!line || !g.nodes[line.root || g.root] || !Array.isArray(line.moves) || line.moves.length > 2048 || line.moves.some(uci => typeof uci !== 'string' || !UCI.test(uci))) throw new Error('Invalid repertoire line.');
     if (!Number.isInteger(line.mistakePly) || line.mistakePly < 0 || line.mistakePly >= line.moves.length) { delete line.mistakePly; delete line.mistakeBy; }
     if (line.mistakeBy !== undefined && !['you', 'opponent'].includes(line.mistakeBy)) delete line.mistakeBy;
+    for (const k of ['opening', 'variation']) line[k] = typeof line[k] === 'string' ? line[k].slice(0,250) : '';
+    line.eco = typeof line.eco === 'string' && /^[A-E][0-9]{2}$/.test(line.eco) ? line.eco : '';
     for (const k of ['white', 'black', 'result', 'gameId']) if (line[k] !== undefined && typeof line[k] !== 'string') delete line[k];
   }
   for (const [key, n] of entries) {

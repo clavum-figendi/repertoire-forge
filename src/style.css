@@ -171,6 +171,10 @@ label small { color: var(--faint); font-weight: 400; }
 .loss { font-size: 20px; font-weight: 650; color: var(--ember); font-variant-numeric: tabular-nums; line-height: 1; }
 .leak-side small { color: var(--faint); font-size: 12px; }
 .slip .loss { color: var(--gold); }
+.leak.dismissed { opacity: .55; }
+.orphan-card { margin-top: 18px; display: grid; gap: 10px; }
+.orphan-card h2 { margin: 0; }
+.dismissed-orphan { border-style: dashed; }
 .empty { display: grid; justify-items: center; gap: 10px; padding: 64px 20px; text-align: center; border: 1px dashed var(--line); border-radius: var(--r); }
 .empty .icon.big { color: var(--faint); }
 .empty p { color: var(--muted); max-width: 46ch; }
