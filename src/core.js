@@ -50,6 +50,35 @@ function parseGame(tokens, headers) {
   lines.unshift(path);
   return lines.filter(p => p.length).map((moves,index) => ({ root: positionKey(fen), fen, moves, opening: (headers.Opening || '').slice(0, 250), variation: (headers.Variation || '').slice(0, 250), eco: /^[A-E][0-9]{2}$/.test(headers.ECO || '') ? headers.ECO : '', white: headers.White || '', black: headers.Black || '', result: index===0 ? (headers.Result || tokens.findLast(t=>/^(1-0|0-1|1\/2-1\/2)$/.test(t)) || '*') : '*' }));
 }
+// Consume each character once. A failed header must not restart a greedy
+// header expression at every later '[' in an attacker-controlled suffix.
+function tokenizePgn(text) {
+  const tokens=[];
+  for(let i=0;i<text.length;) {
+    if(/\s/.test(text[i])){i++;continue;}
+    const start=i,first=text[i++];
+    if(first==='[') {
+      let quoted=false,closed=false;
+      while(i<text.length) {
+        const character=text[i++];
+        if(quoted&&character==='\\'){i++;continue;}
+        if(character==='"')quoted=!quoted;
+        else if(character===']'&&!quoted){closed=true;break;}
+      }
+      if(!closed)throw new Error('Unclosed PGN header');
+    }else if(first==='{') {
+      const end=text.indexOf('}',i);
+      if(end<0)throw new Error('Unclosed PGN comment');
+      i=end+1;
+    }else if(first===';') {
+      const end=text.indexOf('\n',i);i=end<0?text.length:end;
+    }else if(first==='}')throw new Error('Unexpected PGN comment close');
+    else if(first!=='('&&first!==')')while(i<text.length&&!/[\s(){};]/.test(text[i]))i++;
+    tokens.push(text.slice(start,i));
+    if(tokens.length>LIMITS.tokens)throw new Error('PGN token limit exceeded');
+  }
+  return tokens;
+}
 const archiveIds = new WeakMap();
 function canonicalGameId(site) {
   const lichess=/^https:\/\/lichess\.org\/(?:game\/)?([a-zA-Z0-9]{8})(?:\/(?:white|black))?$/.exec(site||'');
@@ -63,7 +92,7 @@ export function importPgn(text, existingGraph, {deduplicate=false, maxStoredPlie
   graph.lines ||= [];
   let ids;
   if(deduplicate){ids=archiveIds.get(graph)||new Set(graph.lines.map(line=>line.gameId).filter(Boolean));archiveIds.set(graph,ids);}
-  const tokens = text.replace(/^\uFEFF/, '').match(/\[(?:[^"\]]|"(?:\\.|[^"\\])*")*\]|\{[^}]*\}|;[^\n]*|\(|\)|[^\s(){};]+/g) || [];
+  const tokens = tokenizePgn(text.replace(/^\uFEFF/, ''));
   if (tokens.length > LIMITS.tokens) throw new Error('PGN token limit exceeded');
   let headers = {}, moves = [], gameNumber = 0, variationDepth = 0, importWork = 0;
   function flush() {

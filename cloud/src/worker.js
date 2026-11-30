@@ -33,6 +33,21 @@ function options(input){
 function publicState(s){const {capHash,pending,...safe}=s;return {...safe,...(s.status==='capacity'?{status:'error',error:'Per-job Free write safety budget reached; export partial result or start another job window'}:{}),pending:!!pending,limits:{newEvaluationsPerStep:2,maxEngineNodes:s.settings.nodes,maxPly:s.settings.maxPly,uploadBytes:MAX_BODY,writeBudget:WRITE_BUDGET},engine:'stockfish-17.1-lite-single',theory:false};}
 export class BacksolveJob extends DurableObject {
  constructor(ctx,env){super(ctx,env);this.busy=false;ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS job (id INTEGER PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS queue (seq INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY); CREATE TABLE IF NOT EXISTS evaluations (key TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS nodes (key TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS cards (key TEXT PRIMARY KEY, data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS lines (seq INTEGER PRIMARY KEY AUTOINCREMENT, data TEXT NOT NULL);`);}
+ // One fixed coordination atom owns the account-wide admission counters. It
+ // never processes games and cannot be selected by the public UUID router.
+ // Reuse the existing SQLite namespace: no new binding/migration is required.
+ admit(creating=false){
+  return this.ctx.storage.transactionSync(()=>{
+   this.sql.exec('CREATE TABLE IF NOT EXISTS admission (id INTEGER PRIMARY KEY, day INTEGER, minute INTEGER, created INTEGER, dispatched INTEGER, recent INTEGER)');
+   const day=Math.floor(Date.now()/86400000),minute=Math.floor(Date.now()/60000);
+   const old=this.sql.exec('SELECT * FROM admission WHERE id=1').toArray()[0];
+   if(old&&(day<old.day||minute<old.minute))return {allowed:false,status:503,error:'Admission clock unavailable'};
+   const created=old?.day===day?old.created:0,dispatched=old?.day===day?old.dispatched:0,recent=old?.minute===minute?old.recent:0;
+   if((creating&&created>=8)||dispatched>=10000||recent>=120)return {allowed:false,status:429,error:'Shared cloud admission budget reached; retry later'};
+   this.sql.exec('INSERT OR REPLACE INTO admission VALUES(1,?,?,?,?,?)',day,minute,created+(creating?1:0),dispatched+1,recent+1);
+   return {allowed:true};
+  });
+ }
  get sql(){return this.ctx.storage.sql;}
  load(){const row=this.sql.exec('SELECT data FROM job WHERE id=1').toArray()[0];return row?JSON.parse(row.data):null;}
  save(s){this.sql.exec('INSERT OR REPLACE INTO job(id,data) VALUES(1,?)',JSON.stringify(s));}
@@ -48,7 +63,10 @@ export class BacksolveJob extends DurableObject {
     await this.ctx.storage.setAlarm(Date.now()+7*86400000);
     return json({...publicState(s),token:capability,capability},201);
    }
-   let s=this.load();if(!s)fail(404,'Job not found');await this.authorize(request,s);
+   let s=this.load();
+   if(!s){await this.ensureRetention(null);}else{await this.authorize(request,s);await this.ensureRetention(s);}
+   s=this.load();
+   if(!s)fail(404,'Job not found');
    if(request.method==='GET'&&!action)return json(publicState(s));
    if(request.method==='GET'&&action==='result')return url.searchParams.has('cursor') ? json(this.result(s,url)) : this.exportBackup(s);
    if(request.method==='DELETE'&&!action){if(this.busy)fail(409,'Step in progress; retry delete');await this.ctx.storage.deleteAll();await this.ctx.storage.deleteAlarm();this.sql.exec('CREATE TABLE IF NOT EXISTS job (id INTEGER PRIMARY KEY, data TEXT NOT NULL)');return json({deleted:true});}
@@ -64,6 +82,7 @@ export class BacksolveJob extends DurableObject {
   } catch(e){console.error(JSON.stringify({event:'job_request_error',message:e.message,status:e.status||500}));return json({error:e.message},e.status||500);}
  }
  async alarm(){await this.ctx.storage.deleteAll();this.sql.exec('CREATE TABLE IF NOT EXISTS job (id INTEGER PRIMARY KEY, data TEXT NOT NULL)');}
+ async ensureRetention(s){if(await this.ctx.storage.getAlarm())return;const base=s??{};base.createdAt??=Date.now();if(s)this.save(base);await this.ctx.storage.setAlarm(base.createdAt+7*86400000);}
  async upload(request,s){
   if(s.platform!=='pgn')fail(400,'Upload only applies to PGN jobs');const input=await body(request);
   if(typeof input.uploadId!=='string'||!/^[-\w]{1,100}$/.test(input.uploadId))fail(400,'Stable uploadId required');
@@ -76,7 +95,7 @@ export class BacksolveJob extends DurableObject {
   const lines=graph.lines.filter(line=>line.moves.length>2*s.minMoves);
   // minMoves filtering uses full main line for short configured maxPly windows.
   if(s.minMoves>0&&s.settings.maxPly<=2*s.minMoves)fail(400,'For uploaded PGN use maxPly > 2*minMoves');
-  this.ctx.storage.transactionSync(()=>{for(const line of lines)this.sql.exec('INSERT INTO queue(data) VALUES(?)',JSON.stringify(line));this.sql.exec('INSERT INTO seen(id) VALUES(?)',id);s.inputDone=input.final===true;s.gamesImported+=lines.length;s.writes+=lines.length+2;this.save(s);});
+  this.ctx.storage.transactionSync(()=>{if(this.load().writes+lines.length+2>WRITE_BUDGET-1000)fail(429,'Per-job write safety budget reached; export partial result');for(const line of lines)this.sql.exec('INSERT INTO queue(data) VALUES(?)',JSON.stringify(line));this.sql.exec('INSERT INTO seen(id) VALUES(?)',id);s.inputDone=input.final===true;s.gamesImported+=lines.length;s.writes+=lines.length+2;this.save(s);});
   return json(publicState(s));
  }
  async fetchBatch(s){
@@ -168,10 +187,27 @@ export class BacksolveJob extends DurableObject {
 export default {async fetch(request,env){
  const origin=request.headers.get('Origin');if(origin&&!ORIGINS.has(origin))return json({error:'Origin not allowed'},403);
  let response;const url=new URL(request.url);
+ try {
  if(request.method==='OPTIONS')response=new Response(null,{status:204});
  else if(url.pathname==='/health'&&request.method==='GET')response=json({ok:true,backend:'sqlite-durable-object',engine:'stockfish-17.1-lite-single',resumable:true});
- else if(url.pathname==='/jobs'&&request.method==='POST'){
-  const id=crypto.randomUUID();url.searchParams.set('id',id);response=await env.JOBS.getByName(id).fetch(new Request(url,request));
- }else {const match=/^\/jobs\/([0-9a-f-]{36})(?:\/(step|result|cancel|pgn))?$/.exec(url.pathname);response=match?await env.JOBS.getByName(match[1]).fetch(request):json({error:'Not found'},404);}
+ else {
+  const creating=url.pathname==='/jobs'&&request.method==='POST';
+  const match=/^\/jobs\/([0-9a-f-]{36})(?:\/(step|result|cancel|pgn))?$/.exec(url.pathname);
+  if(!creating&&!match)response=json({error:'Not found'},404);
+  else {
+   // Validate the bounded creation payload before allocating any job object.
+   const input=creating?options(await body(request)):null;
+   let admission;
+   try {admission=await env.JOBS.getByName('__global_admission_v1').admit(creating);}
+   catch {fail(503,'Cloud admission unavailable');}
+   if(!admission?.allowed)fail(admission?.status||503,admission?.error||'Cloud admission unavailable');
+   if(creating){
+    const id=crypto.randomUUID();url.searchParams.set('id',id);
+    const headers=new Headers(request.headers);headers.delete('Content-Length');
+    response=await env.JOBS.getByName(id).fetch(new Request(url,{method:'POST',headers,body:JSON.stringify(input)}));
+   }else response=await env.JOBS.getByName(match[1]).fetch(request);
+  }
+ }
+ }catch(error){response=json({error:error instanceof HttpError?error.message:'Cloud request unavailable'},error instanceof HttpError?error.status:503);}
  const headers=new Headers(response.headers);headers.set('Vary','Origin');if(origin)headers.set('Access-Control-Allow-Origin',origin);headers.set('Access-Control-Allow-Methods','GET, POST, DELETE, OPTIONS');headers.set('Access-Control-Allow-Headers','Content-Type, Authorization');headers.set('Cache-Control','no-store');return new Response(response.body,{status:response.status,headers});
 }};

@@ -1,7 +1,7 @@
 {
   "worker.js": {
-    "bytes": 76120,
-    "sha256": "5a97c92d64c702dc2a5f1e2f184279736a18e25abd451df3d85fea1bd2e6d59a"
+    "bytes": 80641,
+    "sha256": "9894924815f1420fbb6f8279af9dff85a30ee8a132cb5ee6ecc95949073258f9"
   },
   "stockfish.wasm": {
     "bytes": 7280740,
