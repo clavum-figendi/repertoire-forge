@@ -45,7 +45,7 @@ test('visible reset clears identity, draft, archive and reviews but keeps settin
 });
 test('multiple PGNs append sequentially, deduplicate, and keep the primary username',async({page})=>{
  await open(page);await seed(page);await page.locator('.nav [data-view="games"]').click();
- const files=[{name:'one.pgn',mimeType:'text/plain',buffer:Buffer.from('[White "Other"]\n[Black "A"]\n\n1. d4 d5 *')},{name:'two.pgn',mimeType:'text/plain',buffer:Buffer.from('[White "Other"]\n[Black "B"]\n\n1. c4 e5 *')}];
+ const files=[{name:'one.pgn',mimeType:'text/plain',buffer:Buffer.from('[White "Other"]\n[Black "A"]\n[Site "https://lichess.org/aaaa1111"]\n\n1. d4 d5 *')},{name:'two.pgn',mimeType:'text/plain',buffer:Buffer.from('[White "Other"]\n[Black "B"]\n[Site "https://lichess.org/bbbb2222"]\n\n1. c4 e5 *')}];
  await page.locator('#pgn-file').setInputFiles(files);await expect(page.locator('.page-head .sub')).toContainText('3 imported');
  await page.locator('#pgn-file').setInputFiles(files);await expect(page.locator('.page-head .sub')).toContainText('3 imported');
  await page.reload();await page.waitForFunction(()=>window.__forgeReady);await page.getByRole('button',{name:'Settings',exact:true}).click();await expect(page.locator('#settings-form [name="username"]')).toHaveValue('Me');

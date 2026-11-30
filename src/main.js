@@ -22,6 +22,8 @@ import './style.css';
 
 const SAMPLE = `[Event "Sample"]\n[White "You"]\n[Black "Rival"]\n[Result "0-1"]\n\n1. e4 e5 2. Nf3 Nc6 3. Bc4 Nd4 4. Nxe5 Qg5 5. Nxf7 Qxg2 6. Rf1 Qxe4+ 7. Be2 Nf3# 0-1\n\n[Event "Sample"]\n[White "Rival"]\n[Black "You"]\n[Result "0-1"]\n\n1. d4 d5 2. c4 e6 3. Nc3 Nf6 4. Bg5 Be7 5. e3 O-O 6. Nf3 h6 7. Bh4 b6 0-1\n\n[Event "Sample"]\n[White "You"]\n[Black "Rival"]\n[Result "1/2-1/2"]\n\n1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. c3 Nf6 5. d3 d6 6. O-O O-O 1/2-1/2\n\n[Event "Sample"]\n[White "You"]\n[Black "Rival"]\n[Result "1-0"]\n\n1. e4 e5 2. Nf3 f6 3. Nxe5 fxe5 4. Qh5+ Ke7 5. Qxe5+ Kf7 6. Bc4+ d5 7. Bxd5+ Kg6 8. h4 h5 9. Bxb7 1-0\n\n[Event "Sample"]\n[White "Rival"]\n[Black "You"]\n[Result "1-0"]\n\n1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 Nf6 5. Nc3 g6 6. Be3 Bg7 7. f3 O-O 8. Qd2 Nc6 9. Bc4 Nxd4 10. Bxd4 Be6 1-0`;
 const $ = s => document.querySelector(s);
+/** True while any blocking task OR a background import/analysis owns shared state. */
+const occupied = () => state.busy || state.background;
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const START_FEN = new Chess().fen();
 function blankGraph() { const key = positionKey(START_FEN); return { version: 1, root: key, nodes: { [key]: { key, fen: START_FEN, visits: 0, edges: [] } }, games: 0, warnings: [], lines: [] }; }
@@ -33,6 +35,7 @@ const state = {
   side: 'w', path: [], inspection: null, leaksTab: 'you',
   trainMode: 'review', reviewId: null, answer: null, session: { done: 0, right: 0 }, drill: null, drillSide: 'w',
   busy: false, task: '', controller: null, engine: null, progress: null, notice: '', error: '', storageError: '',
+  background: false, backgroundController: null,
   cloudJob: null, maiaAllowed: false, archive: null, autoAnalyseRemote: true, autoAnalysePgn: false,
 };
 let db, board = null;
@@ -136,11 +139,11 @@ function render() {
       <div class="rail-foot">
         ${state.profile ? `<div class="who" title="${esc(state.profile.platform === 'lichess' ? 'Lichess' : 'Chess.com')}"><span class="avatar">${esc(state.profile.username[0].toUpperCase())}</span><span>${esc(state.profile.username)}</span></div>` : ''}
         <button type="button" class="ghost-icon" data-action="settings" aria-label="Settings">${icon('gear')}</button>
-        <button type="button" class="link reset-link" data-action="reset" ${state.busy ? 'disabled' : ''}>Reset workspace</button>
+        <button type="button" class="link reset-link" data-action="reset" ${occupied() ? 'disabled' : ''}>Reset workspace</button>
       </div>
     </aside>
     <main id="main" data-page="${state.view}">
-      ${state.busy ? taskBar() : ''}
+      ${state.busy || state.background ? taskBar() : ''}
       <div id="notification" aria-live="polite"></div>
       ${({ home: viewHome, repertoire: viewRepertoire, leaks: viewLeaks, train: viewTrain, games: viewGames })[state.view]()}
     </main>
@@ -189,13 +192,13 @@ function viewHome() {
     <header class="page-head">
       <div><h1>${state.profile ? `${esc(state.profile.username)}’s repertoire` : 'Your repertoire'}</h1>
       <p class="sub">${plural(games, 'game')}${state.profile?.lastSync ? ` · synced ${esc(ago(state.profile.lastSync))}` : ''}${you() ? ` · playing as <b>${esc(you())}</b>` : ''}</p></div>
-      ${state.profile ? `<button type="button" class="button" data-action="sync" ${state.busy ? 'disabled' : ''}>${icon('sync')}Sync new games</button>` : ''}
+      ${state.profile ? `<button type="button" class="button" data-action="sync" ${occupied() ? 'disabled' : ''}>${icon('sync')}Sync new games</button>` : ''}
     </header>
     <div class="home-grid">
       ${!state.cards.length || pending ? `<section class="card grow">
         <div>${icon('flame', 'big')}</div>
         <div><h2>${state.cards.length ? 'New games to forge' : 'Forge your repertoire'}</h2><p>${pending ? `About ${plural(pending, 'position')} to analyse${state.cards.length ? ' from your latest games' : ''}. You can keep using the app while it runs.` : 'Everything is analysed.'}</p></div>
-        <button type="button" class="button primary" data-action="grow" ${state.busy || !pending ? 'disabled' : ''}>${icon('bolt')}${state.cards.length ? 'Analyse new games' : 'Start'}</button></section>` : ''}
+        <button type="button" class="button primary" data-action="grow" ${occupied() || !pending ? 'disabled' : ''}>${icon('bolt')}${state.cards.length ? 'Analyse new games' : 'Start'}</button></section>` : ''}
       <section class="card train-cta ${q.length ? '' : 'calm'}">
         <h2>${q.length ? `${q.length} position${q.length === 1 ? '' : 's'} to train` : state.cards.length ? 'All caught up' : 'Training starts after analysis'}</h2>
         <p>${q.length ? `${plural(q.filter(c => c.kind === 'fix').length, 'fix', 'fixes')} · ${plural(q.filter(c => c.kind === 'punish').length, 'punishment')} · ${plural(q.filter(c => c.kind === 'move' || !c.kind).length, 'line move')}` : state.cards.length ? `Next review ${esc(nextDue())}.` : 'Your mistakes become your first lessons.'}</p>
@@ -219,8 +222,8 @@ function connectForm(compact = false) {
       <label><input type="radio" name="platform" value="lichess" ${p.platform !== 'chesscom' ? 'checked' : ''}><span>Lichess</span></label>
       <label><input type="radio" name="platform" value="chesscom" ${p.platform === 'chesscom' ? 'checked' : ''}><span>Chess.com</span></label>
     </div>
-    <div class="connect-row"><label class="sr-only" for="connect-user">Username</label><input id="connect-user" name="username" autocomplete="off" maxlength="30" placeholder="Your username" value="${esc(p.username || '')}" required ${state.busy ? 'disabled' : ''}>
-    <button type="submit" class="button primary" ${state.busy ? 'disabled' : ''}>${icon('download')}Import games</button></div>
+    <div class="connect-row"><label class="sr-only" for="connect-user">Username</label><input id="connect-user" name="username" autocomplete="off" maxlength="30" placeholder="Your username" value="${esc(p.username || '')}" required ${occupied() ? 'disabled' : ''}>
+    <button type="submit" class="button primary" ${occupied() ? 'disabled' : ''}>${icon('download')}Import games</button></div>
     ${!compact ? `<label>Game history<select id="connect-history" name="history">${[['all','Everything'],['100','Latest 100'],['300','Latest 300'],['1000','Latest 1,000']].map(([v,l])=>`<option value="${v}" ${(state.archive?.history || 'all')===v?'selected':''}>${l}</option>`).join('')}</select></label>` : ''}
     <label class="check"><input id="auto-analyse-remote" type="checkbox" ${state.autoAnalyseRemote ? 'checked' : ''}>Analyse after import</label>
     <p class="fine">Public games only, no password. All history by default; date and speed filters live under Games. Sync rechecks your selected archive and skips duplicates, so older games are never skipped by a sync cursor.</p>
@@ -342,7 +345,7 @@ function viewRepertoire() {
   }).join('')}</ul>` : `<p class="muted">${state.cards.length ? 'End of this line.' : 'Nothing analysed yet.'} Play a move on the board to add your own.</p>`}
         <details class="deeper" ${state.inspection ? 'open' : ''}>
           <summary>${icon('search')}Look deeper</summary>
-          <div class="deeper-actions"><button type="button" class="button small" data-action="evaluate" ${state.busy ? 'disabled' : ''}>Stockfish</button><button type="button" class="button small" data-action="theory" ${state.busy ? 'disabled' : ''}>Opening database</button><button type="button" class="button small" data-action="maia" ${state.busy ? 'disabled' : ''}>Maia (human moves)</button><button type="button" class="button small" data-action="copy-fen">Copy FEN</button></div>
+          <div class="deeper-actions"><button type="button" class="button small" data-action="evaluate" ${occupied() ? 'disabled' : ''}>Stockfish</button><button type="button" class="button small" data-action="theory" ${occupied() ? 'disabled' : ''}>Opening database</button><button type="button" class="button small" data-action="maia" ${occupied() ? 'disabled' : ''}>Maia (human moves)</button><button type="button" class="button small" data-action="copy-fen">Copy FEN</button></div>
           <div id="insight">${insightMarkup()}</div>
         </details>
       </section>
@@ -429,7 +432,7 @@ function drillMarkup() {
           <h2>${d ? (msg ? esc(msg[0]) : 'Your move') : 'Ready'}</h2>
           <p>${d ? (msg ? esc(msg[1]) : 'Opponents reply as often as they did in your games.') : 'Play your repertoire against the replies you meet most.'}${expected ? ` Expected: <b>${esc(expected)}</b>.` : ''}</p>
           ${d?.moves.length ? `<p class="line">${esc(moveText(d.moves.map(m => m.san), rootFen()))}</p>` : ''}
-          <button type="button" class="button primary" data-action="start-drill">${icon('play')}${d ? 'Play again' : 'Start'}</button>
+          <button type="button" class="button primary" data-action="start-drill" ${occupied() ? 'disabled' : ''}>${icon('play')}${d ? 'Play again' : 'Start'}</button>
         </div>
       </section>
     </div>`;
@@ -464,14 +467,14 @@ function viewGames() {
       <section class="card">
         <h2>Paste or upload PGN</h2>
         <label class="sr-only" for="pgn">PGN</label>
-        <textarea id="pgn" placeholder="[Event &quot;…&quot;]&#10;1. e4 e5 2. Nf3 …" ${state.busy ? 'disabled' : ''}>${esc(state.draft)}</textarea>
+        <textarea id="pgn" placeholder="[Event &quot;…&quot;]&#10;1. e4 e5 2. Nf3 …" ${occupied() ? 'disabled' : ''}>${esc(state.draft)}</textarea>
         <p class="fine">Appends to your existing games without replacing your workspace. Choose multiple PGNs, up to 10 MB each; duplicates are skipped. Your primary username stays unchanged (Settings → Train: both colours).</p>
-        <div class="row"><button type="button" class="button primary" data-action="import" ${state.busy ? 'disabled' : ''}>Add games</button><label class="button" for="pgn-file">${icon('upload')}Upload PGNs<input id="pgn-file" type="file" accept=".pgn,.txt" multiple class="sr-only" ${state.busy ? 'disabled' : ''}></label>${!source.games ? '<button type="button" class="link" data-action="sample">Sample games</button>' : ''}</div>
+        <div class="row"><button type="button" class="button primary" data-action="import" ${occupied() ? 'disabled' : ''}>Add games</button><label class="button" for="pgn-file">${icon('upload')}Upload PGNs<input id="pgn-file" type="file" accept=".pgn,.txt" multiple class="sr-only" ${occupied() ? 'disabled' : ''}></label>${!source.games ? '<button type="button" class="link" data-action="sample">Sample games</button>' : ''}</div>
         <label class="check"><input id="auto-analyse-pgn" type="checkbox" ${state.autoAnalysePgn ? 'checked' : ''}>Analyse after adding PGNs</label>
       </section>
     </div>
     <section class="card">
-      <header class="row-between"><h2>Imported games</h2>${source.games ? `<button type="button" class="button primary small" data-action="grow" ${state.busy ? 'disabled' : ''}>${icon('bolt')}Analyse</button>` : ''}</header>
+      <header class="row-between"><h2>Imported games</h2>${source.games ? `<button type="button" class="button primary small" data-action="grow" ${occupied() ? 'disabled' : ''}>${icon('bolt')}Analyse</button>` : ''}</header>
       ${recent.length ? `<ul class="game-list">${recent.map(g => {
     const pruned = byGame.get(g.game);
     const me = you().toLowerCase(), color = g.white?.toLowerCase() === me ? 'w' : g.black?.toLowerCase() === me ? 'b' : null;
@@ -551,7 +554,7 @@ function mountViewBoard() {
       for (const e of edges.slice(0, 4)) arrows.push({ from: e.uci.slice(0, 2), to: e.uci.slice(2, 4), kind: 'reply', weight: 0.3 + 0.7 * e.count / max });
     }
     const ucis = pathUcis() || [], lastUci = ucis.at(-1);
-    options = { fen, flipped: state.side === 'b', interactive: !state.busy, arrows, last: lastUci ? { from: lastUci.slice(0, 2), to: lastUci.slice(2, 4) } : null, onMove: addOwnMove };
+    options = { fen, flipped: state.side === 'b', interactive: !occupied(), arrows, last: lastUci ? { from: lastUci.slice(0, 2), to: lastUci.slice(2, 4) } : null, onMove: addOwnMove };
   } else if (state.view === 'train' && state.trainMode === 'review') {
     const c = currentReview(); if (!c) return;
     const a = state.answer, arrows = [];
@@ -561,7 +564,7 @@ function mountViewBoard() {
     const d = state.drill, fen = d?.fen || rootFen(), arrows = [];
     if (d?.outcome && d.expected?.length) for (const u of d.expected) arrows.push({ from: u.slice(0, 2), to: u.slice(2, 4), kind: 'good', weight: 0.8 });
     const last = d?.moves.at(-1)?.uci;
-    options = { fen, flipped: (d?.side || state.drillSide) === 'b', interactive: Boolean(d && !d.outcome && d.turn === d.side), arrows, last: last ? { from: last.slice(0, 2), to: last.slice(2, 4) } : null, onMove: drillMove };
+    options = { fen, flipped: (d?.side || state.drillSide) === 'b', interactive: Boolean(d && !d.outcome && d.turn === d.side) && !occupied(), arrows, last: last ? { from: last.slice(0, 2), to: last.slice(2, 4) } : null, onMove: drillMove };
   }
   board = options ? mountBoard(el, options) : null;
 }
@@ -625,7 +628,7 @@ function startDrillSession() {
 }
 
 async function importText(text, isBook = false, duringTask = false) {
-  if (state.busy && !duringTask) return;
+  if (occupied() && !duringTask) return;
   try {
     if (new TextEncoder().encode(text).byteLength > 10 * 1024 * 1024) throw new Error('PGN limit is 10 MB per file. Split the file first.');
     if (isBook && state.book && !confirm('Replace your existing reference book?')) return;
@@ -651,11 +654,22 @@ function adoptIdentity(graph) {
 }
 
 async function task(label, fn) {
-  if (state.busy) return;
+  if (occupied()) return;
   state.busy = true; state.task = label; state.controller = new AbortController(); state.progress = null; state.error = ''; render();
   try { await fn(state.controller.signal); }
   catch (e) { notify(state.controller?.signal.aborted ? 'Cancelled. Nothing was lost; analysed positions are remembered.' : e.message, true); }
   finally { state.engine?.close(); state.engine = null; state.busy = false; state.controller = null; render(); }
+}
+// Long-running jobs (archive import, analysis) run in the background: the user can keep
+// browsing and training existing cards while they work. Engine-based actions and anything
+// that mutates the shared graph are gated by occupied() until the job finishes.
+async function backgroundTask(label, fn) {
+  if (occupied()) return false;
+  state.background = true; state.task = label; state.backgroundController = new AbortController(); state.progress = null; state.error = ''; render();
+  const signal = state.backgroundController.signal;
+  try { await fn(signal); return true; }
+  catch (e) { notify(signal.aborted ? 'Cancelled. Everything processed so far is kept.' : e.message, true); return false; }
+  finally { state.engine?.close(); state.engine = null; state.background = false; state.backgroundController = null; state.task = ''; state.progress = null; render(); }
 }
 function updateProgress(p) {
   state.progress = typeof p === 'string' ? p : { ...state.progress, ...p };
@@ -679,7 +693,7 @@ async function reference(fen, source, signal) { try { return await getTheory(fen
 async function grow() {
   const source = state.sourceGraph || state.graph;
   if (!source.games) return;
-  await task('Forging your repertoire', async signal => {
+  await backgroundTask('Forging your repertoire', async signal => {
     if (state.source === 'book' && !state.book) throw new Error('No book loaded. Import a book PGN in Settings or choose another opening reference.');
     const e = await engine(signal);
     const settings = { ...state.settings }, ref = state.source;
@@ -716,33 +730,54 @@ async function importRemote({ platform, username }, sync = false) {
     if (platform === 'chesscom') return notify('Cloud processing currently fetches Lichess only. For Chess.com use the native tool or upload a PGN.', true);
     return runCloudArchive({ platform, username, minMoves, timeControls, since, until, maxGames: Number.isFinite(maxGames) ? maxGames : null });
   }
+  if (occupied()) return notify('Finish the current task first.', true);
   state.archive = { history, minMoves, timeControls, from: dates[0], to: dates[1] };
-  let added = 0;
-  await task(sync ? 'Syncing new games' : `Importing ${username}`, async signal => {
-    const before = state.sourceGraph || state.graph;
-    const graph = structuredClone(before);
-    let capacityStop = false;
-    try {
-      const result = await fetchGames(platform, username, { maxGames, minMoves, timeControls, since, until, signal,
-        onProgress: p => updateProgress(`Scanned ${p.scanned} · ${p.matched} matching`),
-        onBatch: async text => { signal.throwIfAborted(); const r = appendArchiveBatch(graph, text, { maxStoredPlies: Math.max(80, state.settings.maxPly) }); if (r.stopped) { capacityStop = true; throw new Error(r.reason); } await new Promise(r2 => setTimeout(r2, 0)); } });
-      added = graph.games - before.games;
-      finishImport(graph, added, platform, username);
-      notify(added ? `Imported ${added} new game${added === 1 ? '' : 's'} (${result.matched} matched).` : 'No new matching games.');
-    } catch (error) {
-      if (!capacityStop) throw error;
-      added = graph.games - before.games;
-      finishImport(graph, added, platform, username);
-      notify(`Archive capacity reached. Kept ${added} new games; analyse them, or use cloud/native processing for the rest.`);
-    }
-    await save();
-  });
-  if (added && !state.busy && state.autoAnalyseRemote) await grow();
-}
-function finishImport(graph, added, platform, username) {
-  state.profile = { platform, username, lastSync: Date.now() };
-  if (!state.settings.username) state.settings = { ...state.settings, username };
-  if (added) { state.sourceGraph = graph; if (!state.cards.length) state.graph = graph; state.drill = null; contextCache.clear(); }
+  const before = state.sourceGraph || state.graph;
+  const graph = structuredClone(before);
+  let added = 0, capacityStop = false, matched = 0;
+  // Background import: publish each batch as it arrives so the user can browse the growing
+  // repertoire and train existing cards while the rest of the history is still fetching.
+  state.background = true; state.backgroundController = new AbortController();
+  state.task = sync ? 'Syncing new games' : `Importing ${username}`; state.progress = 'Starting…'; state.error = '';
+  render();
+  const signal = state.backgroundController.signal;
+  let lastRender = 0, lastSave = 0;
+  const publish = force => {
+    added = graph.games - before.games;
+    state.profile = { platform, username, lastSync: Date.now() };
+    if (!state.settings.username) state.settings = { ...state.settings, username };
+    if (added) { state.sourceGraph = graph; if (!state.cards.length) state.graph = graph; contextCache.clear(); }
+    const now = Date.now();
+    if (force || now - lastSave > 4000) { lastSave = now; persist().catch(() => {}); }
+    // Never rebuild the DOM out from under an open dialog or a field the user is typing in.
+    const ae = document.activeElement;
+    const interacting = document.querySelector('dialog[open]') || (ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName));
+    if (force || now - lastRender > 1000) { lastRender = now; if (interacting) updateProgress(state.progress); else render(); }
+  };
+  try {
+    const result = await fetchGames(platform, username, { maxGames, minMoves, timeControls, since, until, signal,
+      onProgress: p => { matched = p.matched; updateProgress(`Scanned ${p.scanned} · ${p.matched} matching · ${graph.games - before.games} added`); },
+      onBatch: async text => {
+        signal.throwIfAborted();
+        const r = appendArchiveBatch(graph, text, { maxStoredPlies: Math.max(80, state.settings.maxPly) });
+        if (r.stopped) { capacityStop = true; throw new Error(r.reason); }
+        publish(false);
+        await new Promise(r2 => setTimeout(r2, 0));
+      } });
+    matched = result.matched;
+    publish(true);
+    notify(added ? `Imported ${added} new game${added === 1 ? '' : 's'} (${matched} matched).` : 'No new matching games.');
+  } catch (error) {
+    // Import is purely additive: whatever valid games arrived are kept, never discarded.
+    publish(true);
+    if (capacityStop) notify(`Archive capacity reached. Kept ${added} new games; analyse them, or use cloud/native processing for the rest.`);
+    else if (signal.aborted) notify(`Import cancelled. Kept ${added} new game${added === 1 ? '' : 's'} fetched so far.`);
+    else notify(`Import stopped: ${error.message} Kept ${added} new game${added === 1 ? '' : 's'} fetched so far.`, true);
+  } finally {
+    state.background = false; state.backgroundController = null; state.task = ''; state.progress = null;
+    await save(); render();
+  }
+  if (added && state.autoAnalyseRemote) await grow();
 }
 async function runCloudArchive(filters) {
   await task('Cloud processing', async signal => {
@@ -790,7 +825,7 @@ async function inspectMaia() {
   });
 }
 async function restore(file) {
-  if (state.busy) return;
+  if (occupied()) return;
   try {
     if (file.size > 60 * 1024 * 1024) throw new Error('Backup limit is 60 MB.');
     const data = JSON.parse(await file.text());
@@ -841,7 +876,7 @@ function bind() {
   if (connect) connect.onsubmit = e => { e.preventDefault(); const d = new FormData(connect); importRemote({ platform: d.get('platform'), username: String(d.get('username')).trim() }); };
   if ($('#pgn')) $('#pgn').oninput = e => { state.draft = e.target.value; };
   for (const [id, isBook] of [['pgn-file', false], ['book-file', true]]) if ($('#' + id)) $('#' + id).onchange = async e => {
-    const files = [...e.target.files]; if (!files.length || state.busy) return;
+    const files = [...e.target.files]; if (!files.length || occupied()) return;
     let added=false;
     await task(isBook ? 'Loading reference book' : 'Adding PGNs', async signal => {
       for (const f of files) { signal.throwIfAborted(); if (f.size > 10*1024*1024) { notify(`${f.name}: PGN limit is 10 MB per file. Split it first.`,true); continue; } const text=await f.text(); signal.throwIfAborted(); added=await importText(text,isBook,true) || added; }
@@ -874,7 +909,7 @@ async function runAction(action) {
     'more-leaks': () => { state.leakLimit += 100; render(); },
     settings: () => $('#settings-dialog').showModal(),
     'close-dialog': () => document.querySelectorAll('dialog[open]').forEach(d => d.close()),
-    sample: () => importText(SAMPLE), import: async () => { if (await importText($('#pgn').value) && state.autoAnalysePgn) await grow(); }, grow, cancel: () => { state.controller?.abort(); state.engine?.close(); state.engine = null; updateProgress('Cancelling…'); },
+    sample: () => importText(SAMPLE), import: async () => { if (await importText($('#pgn').value) && state.autoAnalysePgn) await grow(); }, grow, cancel: () => { state.controller?.abort(); state.backgroundController?.abort(); state.engine?.close(); state.engine = null; updateProgress('Cancelling…'); },
     sync: () => state.profile && importRemote(state.profile, true),
     'start-review': () => { state.view = 'train'; state.trainMode = 'review'; state.answer = null; state.reviewId = null; render(); },
     reveal: () => { const c = currentReview(); if (c) { state.reviewId = c.id; state.answer = { uci: null, san: '', correct: false, revealed: true }; render(); } },
@@ -895,7 +930,7 @@ async function runAction(action) {
     'export-anki': async () => { download('repertoire-forge.apkg', await exportAnki(activeCards()), 'application/octet-stream'); notify('Anki deck downloaded.'); },
     backup: () => download('repertoire-forge.json', JSON.stringify({ format: 'repertoire-forge', version: 1, createdAt: new Date().toISOString(), ...snapshot() }), 'application/json'),
     reset: async () => {
-      if (state.busy || !confirm('Reset local workspace? This deletes games, repertoire, username, profile, PGN draft, archive filters, dismissals and review progress. Engine settings, theme and reference book are kept. Download a backup first. Any cloud job stays on the server; delete it through Games → Filters and large archives → Delete cloud job.')) return;
+      if (occupied() || !confirm('Reset local workspace? This deletes games, repertoire, username, profile, PGN draft, archive filters, dismissals and review progress. Engine settings, theme and reference book are kept. Download a backup first. Any cloud job stays on the server; delete it through Games → Filters and large archives → Delete cloud job.')) return;
       Object.assign(state, { graph: blankGraph(), sourceGraph: null, cards: [], mistakes: [], path: [], inspection: null, profile: null, draft: '', archive: null, dismissed: [], dismissedPositions: {}, showDismissed: false, leakSearch: '', leakSort: 'cost', leakLimit: 100, analysisCache: {}, theoryCache: {}, reviewLog: [], reviewId: null, answer: null, session: {done:0,right:0}, drill: null, view: 'home', grownGames: 0, grownAt: 0, settings: {...state.settings,username:''} });
       contextCache.clear(); $('#settings-dialog')?.close(); await save(); render(); notify('Local workspace cleared. Engine settings, theme and book kept. Cloud jobs are unchanged; delete through Games.');
     },
