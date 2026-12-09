@@ -22,8 +22,11 @@ export function linesForSide(lines = [], side, username = '') {
   return lines.filter(line => (side === 'w' ? line.white : line.black)?.toLowerCase() === user || line.manual);
 }
 
-const DAY = 86400000;
-export const dayKey = (t = Date.now()) => new Date(t).toISOString().slice(0, 10);
+const pad = n => String(n).padStart(2, '0');
+/** Calendar day in the user's own time zone: "today" turns over at their midnight, not at UTC's. */
+export const dayKey = (t = Date.now()) => { const d = new Date(t); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+/** The same clock time `days` calendar days earlier (a day is not always 24 hours). */
+const daysBefore = (t, days) => { const d = new Date(t); d.setDate(d.getDate() - days); return d.getTime(); };
 const priority = c => (c.kind === 'fix' ? 3 : c.kind === 'punish' ? 2 : 1) * 1000 + Math.min(999, c.seen || 0);
 
 /** Due reviews first (most overdue first), then new cards by priority within today's allowance. */
@@ -79,9 +82,8 @@ export function moveText(sans, startFen) {
 /** Consecutive days (ending today or yesterday) with at least one review. */
 export function streak(log = [], now = Date.now()) {
   const days = new Set(log.map(entry => dayKey(entry.t)));
-  let count = 0, t = now;
-  if (!days.has(dayKey(t))) t -= DAY;
-  while (days.has(dayKey(t))) { count++; t -= DAY; }
+  let count = 0, back = days.has(dayKey(now)) ? 0 : 1;
+  while (days.has(dayKey(daysBefore(now, back)))) { count++; back++; }
   return count;
 }
 
@@ -95,4 +97,44 @@ export function coverage(cards) {
     if (c.kind === 'punish') out[side].punish++;
   }
   return out;
+}
+
+/** Review activity for the last `span` days (oldest first), recall rate, and how far the cards have matured. */
+export function reviewSummary(log = [], cards = [], now = Date.now(), span = 14) {
+  const days = Array.from({ length: span }, (_, i) => ({ key: dayKey(daysBefore(now, span - 1 - i)), count: 0, correct: 0 }));
+  const byKey = new Map(days.map(d => [d.key, d])), first = daysBefore(now, span);
+  for (let i = log.length - 1; i >= 0 && log[i].t > first; i--) {
+    const day = byKey.get(dayKey(log[i].t));
+    if (day) { day.count++; if (log[i].correct) day.correct++; }
+  }
+  const reviews = days.reduce((n, d) => n + d.count, 0), stages = { fresh: 0, learning: 0, mature: 0 };
+  for (const c of cards) stages[!c.repetitions && !c.lapses && !c.reviewed ? 'fresh' : c.interval >= 21 ? 'mature' : 'learning']++;
+  return { days, reviews, recall: reviews ? days.reduce((n, d) => n + d.correct, 0) / reviews : null, ...stages };
+}
+
+/**
+ * Results per opening and colour for the user's games: most played first. `analysed` lines (cut at
+ * the first mistake) tell in how many of those games the user slipped first. Games whose PGN names
+ * no opening are grouped by `unnamed(line)`.
+ */
+export function openingStats(lines = [], analysed = [], username = '', unnamed = () => 'Unclassified') {
+  const user = username.trim().toLowerCase(), out = new Map();
+  if (!user) return [];
+  const slipped = new Set();
+  for (const line of analysed) if (line.mistakeBy === 'you' && line.game !== undefined) slipped.add(line.game);
+  const seen = new Set();
+  for (const line of lines) {
+    if (line.game === undefined || seen.has(line.game)) continue;
+    seen.add(line.game);
+    const side = line.white?.toLowerCase() === user ? 'w' : line.black?.toLowerCase() === user ? 'b' : null;
+    if (!side) continue;
+    const name = line.opening?.split(':')[0].trim() || line.eco || unnamed(line), id = side + name;
+    const entry = out.get(id) || { name, side, games: 0, wins: 0, draws: 0, losses: 0, slips: 0 };
+    entry.games++;
+    if (line.result === '1/2-1/2') entry.draws++;
+    else if (line.result === '1-0' || line.result === '0-1') entry[(line.result === '1-0') === (side === 'w') ? 'wins' : 'losses']++;
+    if (slipped.has(line.game)) entry.slips++;
+    out.set(id, entry);
+  }
+  return [...out.values()].sort((a, b) => b.games - a.games || (a.name < b.name ? -1 : 1));
 }

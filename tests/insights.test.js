@@ -39,3 +39,25 @@ test('contexts, move text, streaks and coverage', () => {
   const cov = coverage([{ fen: 'x w', kind: 'fix' }, { fen: 'x b', kind: 'punish' }, { fen: 'x b', kind: 'move' }]);
   assert.deepEqual(cov, { w: { positions: 1, fixes: 1, punish: 0 }, b: { positions: 2, fixes: 0, punish: 1 } });
 });
+
+test('review summary counts recent days, recall and card stages', async () => {
+  const { reviewSummary } = await import('../src/insights.js');
+  const day = 86400000, now = new Date(2026, 2, 10, 12).getTime();
+  const log = [{ t: now - 20 * day, correct: true }, { t: now - 2 * day, correct: true }, { t: now - 2 * day, correct: false }, { t: now, correct: true }];
+  const cards = [{ repetitions: 0, lapses: 0 }, { repetitions: 2, interval: 3 }, { repetitions: 5, interval: 30 }, { repetitions: 0, lapses: 1, interval: 0.01 }];
+  const s = reviewSummary(log, cards, now, 14);
+  assert.equal(s.days.length, 14);
+  assert.deepEqual(s.days.slice(-3).map(d => d.count), [2, 0, 1]);
+  assert.equal(s.reviews, 3); assert.equal(s.recall, 2 / 3);
+  assert.deepEqual([s.fresh, s.learning, s.mature], [1, 2, 1]);
+  assert.equal(reviewSummary([], [], now).recall, null);
+});
+
+test('opening results are grouped by family and colour, with first slips counted', async () => {
+  const { openingStats } = await import('../src/insights.js');
+  const game = (w, b, opening, result, moves = '1. e4') => `[White "${w}"]\n[Black "${b}"]\n${opening ? `[Opening "${opening}"]\n` : ''}[Result "${result}"]\n\n${moves} ${result}`;
+  const g = importPgn([game('Me', 'A', 'Sicilian Defense: Najdorf', '1-0'), game('Me', 'B', 'Sicilian Defense: Dragon', '0-1'), game('C', 'me', 'Sicilian Defense', '0-1'), game('D', 'E', 'Italian Game', '1-0'), game('Me', 'F', '', '1/2-1/2', '1. d4 d5')].join('\n\n'));
+  const stats = openingStats(g.lines, [{ game: 1, mistakeBy: 'you' }, { game: 0, mistakeBy: 'opponent' }], 'ME', () => 'Other');
+  assert.deepEqual(stats.map(o => [o.side, o.name, o.games, o.wins, o.draws, o.losses, o.slips]), [['w', 'Sicilian Defense', 2, 1, 0, 1, 1], ['w', 'Other', 1, 0, 1, 0, 0], ['b', 'Sicilian Defense', 1, 1, 0, 0, 0]]);
+  assert.deepEqual(openingStats(g.lines, [], ''), []);
+});

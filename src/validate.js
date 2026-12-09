@@ -5,7 +5,9 @@ import { DEFAULT_SETTINGS, positionKey } from './core.js';
 import { MAIA_RATING } from './maia.js';
 import { cloudBase, DEFAULT_CLOUD_URL } from './cloud-client.js';
 
-export const DEFAULTS = Object.freeze({ ...DEFAULT_SETTINGS, depth: 12, newPerDay: 20, theme: 'auto' });
+export const BOARD_THEMES = Object.freeze(['slate', 'wood', 'green']);
+export const DEFAULTS = Object.freeze({ ...DEFAULT_SETTINGS, depth: 12, newPerDay: 20, theme: 'auto', boardTheme: BOARD_THEMES[0] });
+export const EXPORT_DEFAULTS = Object.freeze({ content: 'consolidated', side: 'both', layout: 'tree', minReplies: 1, annotate: false });
 const UCI = /^[a-h][1-8][a-h][1-8][qrbn]?$/;
 const sanOf = (fen, uci) => { try { return new Chess(fen).move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] }).san; } catch { return uci; } };
 
@@ -92,6 +94,7 @@ export function boundedSettings(s) {
   if (!['both', 'white', 'black'].includes(s.trainSide)) throw new Error('Invalid training side.');
   out.trainSide = s.trainSide; out.username = String(s.username || '').trim().slice(0, 40);
   out.theme = ['auto', 'light', 'dark'].includes(s.theme) ? s.theme : 'auto';
+  out.boardTheme = BOARD_THEMES.includes(s.boardTheme) ? s.boardTheme : BOARD_THEMES[0];
   return out;
 }
 export function cleanProfile(p) {
@@ -99,3 +102,11 @@ export function cleanProfile(p) {
   return { platform: p.platform, username: p.username, lastSync: Number.isFinite(p.lastSync) ? p.lastSync : 0 };
 }
 
+export function cleanLog(log) {
+  if (!Array.isArray(log)) return [];
+  return log.slice(-5000).filter(e => Number.isFinite(e?.t)).map(e => ({ t: e.t, ...(typeof e.id === 'string' && e.id.length <= 100 ? { id: e.id } : {}), ...(['again', 'hard', 'good', 'easy'].includes(e.grade) ? { grade: e.grade } : {}), correct: Boolean(e.correct), fresh: Boolean(e.fresh) }));
+}
+export function cleanExportOptions(o) {
+  const pick = (k, allowed) => allowed.includes(o?.[k]) ? o[k] : EXPORT_DEFAULTS[k], replies = Math.round(Number(o?.minReplies));
+  return { content: pick('content', ['consolidated', 'full']), side: pick('side', ['both', 'w', 'b']), layout: pick('layout', ['tree', 'lines']), minReplies: replies >= 1 && replies <= 1000 ? replies : 1, annotate: Boolean(o?.annotate) };
+}
