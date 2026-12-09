@@ -382,31 +382,69 @@ export function reviewCard(card, grade, now = Date.now()) {
   next.due = now + next.interval * 86400000;
   return next;
 }
+/** Walk a line through graph edges (no move generation); calls visit(key, index) before each move and at the end. */
+function walkLine(graph, line, visit) {
+  let key = line.root || graph.root;
+  for (let i = 0; ; i++) {
+    if (visit(key, i) === false || i >= line.moves.length) return;
+    const edge = graph.nodes[key]?.edges.find(e => e.uci === line.moves[i]);
+    if (!edge) return;
+    key = edge.to;
+  }
+}
+// A hand-added line is a path, not a game: it must not inherit a game's identity or verdicts.
+const pathOnly = ({ mistakePly, mistakeBy, mistakeLoss, punished, game, gameId, result, count, ...line }) => line;
+const lineId = line => (line.root || '') + '|' + line.moves.join(' ');
 export function addMove(input, key, uci) {
   if (typeof uci !== 'string' || !/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(uci)) throw new Error('Manual move must be UCI');
   if (!input.nodes[key]) throw new Error('Unknown position');
   const graph = structuredClone(input), chess = new Chess(input.nodes[key].fen);
   const edge = connect(graph, chess, uci, 0, true);
-  const lines = sourceLines(input, 512), additions = [];
-  for (const line of lines) {
-    const board = new Chess(line.fen || input.nodes[line.root || input.root].fen);
-    for (let i = 0; i <= line.moves.length; i++) {
-      if (positionKey(board.fen()) === key) {
-        additions.push({...line, moves:[...line.moves.slice(0,i),edge.uci], manual:true});
-        break;
-      }
-      if (i < line.moves.length) move(board,line.moves[i]);
-    }
-  }
-  if (!additions.length) additions.push({root:key,fen:input.nodes[key].fen,moves:[edge.uci],manual:true});
-  graph.lines = [...lines, ...additions];
+  const lines = sourceLines(input, 512), existing = new Set(lines.map(lineId)), additions = new Map();
+  let reached = false;
+  for (const line of lines) walkLine(input, line, (at, i) => {
+    if (at !== key) return true;
+    reached = true;
+    const added = { ...pathOnly(line), root: line.root || input.root, moves: [...line.moves.slice(0, i), edge.uci], manual: true }, id = lineId(added);
+    if (!existing.has(id) && !additions.has(id)) additions.set(id, added);
+    return false;
+  });
+  if (!reached && !existing.has(lineId({ root: key, moves: [edge.uci] }))) additions.set('', { root: key, fen: input.nodes[key].fen, moves: [edge.uci], manual: true });
+  graph.lines = [...lines, ...additions.values()];
   return graph;
 }
-export function exportPgn(graph) {
+/**
+ * Undo a hand-added move: drops every hand-added line that plays `uci` from `key` (and anything
+ * added after it) and the edge itself once no remaining line uses it. Moves from games are kept.
+ */
+export function removeMove(input, key, uci) {
+  if (!input.nodes[key]?.edges.some(e => e.uci === uci)) throw new Error('Unknown move');
+  const graph = structuredClone(input);
+  let used = false, removed = 0;
+  const through = line => { let hit = false; walkLine(input, line, (at, i) => !(hit = at === key && line.moves[i] === uci)); return hit; };
+  graph.lines = (graph.lines || []).filter(line => {
+    if (!through(line)) return true;
+    if (line.manual) { removed++; return false; }
+    return used = true;
+  });
+  if (!removed) throw new Error('Only moves you added can be removed');
+  if (used) delete graph.nodes[key].edges.find(e => e.uci === uci).manual;
+  else graph.nodes[key].edges = graph.nodes[key].edges.filter(e => e.uci !== uci || e.count > 0);
+  return graph;
+}
+const pgnText = value => String(value ?? '').replace(/[\\"]/g, '\\$&').replace(/[\r\n]+/g, ' ');
+// Move numbers stay glued to their move ('\u00a0' until wrapped).
+const wrap = (text, width = 80) => text.split(' ').reduce((rows, word) => { const last = rows.length - 1; if (rows[last] && rows[last].length + word.length + 1 > width) rows.push(word); else rows[last] += (rows[last] ? ' ' : '') + word; return rows; }, ['']).join('\n').replaceAll('\u00a0', ' ');
+/**
+ * Render move sequences as PGN. Lines sharing a start position fold into one game with nested
+ * variations (layout 'tree', first line = main line) or become one game each (layout 'lines').
+ * `headers(fen)` supplies extra tags; `comment(key, uci)` may return a text to attach to a move.
+ */
+export function linesToPgn(lines, { graph, layout = 'tree', headers = () => ({}), comment } = {}) {
   const groups = new Map();
   let work = 0;
-  for (const line of sourceLines(graph,512)) {
-    const fen = line.fen || graph.nodes[line.root || graph.root].fen;
+  for (const line of lines) {
+    const fen = line.fen || graph?.nodes[line.root || graph.root]?.fen || START;
     let trie = groups.get(fen);
     if (!trie) { trie = new Map(); groups.set(fen,trie); }
     const chess = new Chess(fen), seen = new Set();
@@ -420,23 +458,32 @@ export function exportPgn(graph) {
       trie = trie.get(uciOf(m));
     }
   }
-  function render(trie, fen) {
-    const entries = [...trie.entries()];
-    if (!entries.length) return '';
-    function branch([uci, children], includeTail = true) {
-      const chess = new Chess(fen), fields = fen.split(' ');
-      const prefix = fields[5] + (chess.turn() === 'w' ? '. ' : '... ');
-      const m = move(chess,uci);
-      return { text: prefix + m.san, tail: includeTail ? render(children,chess.fen()) : '', fen:chess.fen() };
-    }
-    const main = branch(entries[0],false);
-    const variations = entries.slice(1).map(entry => { const b = branch(entry); return `(${b.text}${b.tail ? ' ' + b.tail : ''})`; });
-    const tail = render(entries[0][1], main.fen);
-    return [main.text,...variations,tail].filter(Boolean).join(' ');
+  function step(fen, uci, first) {
+    const chess = new Chess(fen), black = chess.turn() === 'b';
+    const m = move(chess,uci), note = comment?.(positionKey(fen), uciOf(m));
+    return { text: (black ? first ? fen.split(' ')[5] + '...\u00a0' : '' : fen.split(' ')[5] + '.\u00a0') + m.san + (note ? ` {${String(note).replace(/[{}]/g, '')}}` : ''), fen: chess.fen(), noted: Boolean(note) };
   }
-  return [...groups].map(([fen,trie]) => {
-    const setup = fen === START ? '' : `\n[SetUp "1"]\n[FEN "${fen}"]`;
-    return `[Event "Repertoire Forge"]\n[Result "*"]${setup}\n\n${render(trie,fen)} *`;
-  }).join('\n\n');
+  // Iterative on the main line (depth = nesting of variations only), so long lines cannot overflow the stack.
+  function render(trie, fen, first = true) {
+    const parts = [];
+    while (trie.size) {
+      const [[uci, children], ...rest] = trie.entries(), main = step(fen, uci, first);
+      parts.push(main.text, ...rest.map(([other, tail]) => { const b = step(fen, other, true), more = render(tail, b.fen, b.noted); return `(${b.text}${more ? ' ' + more : ''})`; }));
+      first = rest.length > 0 || main.noted; trie = children; fen = main.fen;
+    }
+    return parts.join(' ');
+  }
+  function paths(trie, prefix = [], out = []) {
+    if (!trie.size && prefix.length) out.push(prefix);
+    for (const [uci, children] of trie) paths(children, [...prefix, uci], out);
+    return out;
+  }
+  const game = (fen, trie, extra = {}) => {
+    const tags = { Event: 'Repertoire Forge', ...headers(fen), ...extra, Result: '*', ...(fen === START ? {} : { SetUp: '1', FEN: fen }) };
+    return `${Object.entries(tags).map(([k, v]) => `[${k} "${pgnText(v)}"]`).join('\n')}\n\n${wrap(`${render(trie, fen)} *`.trim())}`;
+  };
+  return [...groups].flatMap(([fen, trie]) => layout === 'lines'
+    ? paths(trie).map((moves, i) => game(fen, moves.reduceRight((tail, uci) => new Map([[uci, tail]]), new Map()), { Round: String(i + 1) }))
+    : [game(fen, trie)]).join('\n\n');
 }
-
+export function exportPgn(graph, options) { return linesToPgn(sourceLines(graph,512), { graph, ...options }); }
