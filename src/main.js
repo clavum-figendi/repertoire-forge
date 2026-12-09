@@ -1,14 +1,6 @@
-import { cleanDismissals, recallCards, mistakePosition, buildContextIndex, selectMistakes, archiveOptions } from './repertoire-management.js';
-const dismissalPositions = data => {
-  const mistakes = new Map(cleanMistakes(data.mistakes).map(m => [m.id,m]));
-  return Object.fromEntries(cleanDismissals(data.dismissed).map(id => {
-    const saved = data.dismissedPositions?.[id];
-    return [id, typeof saved === 'string' && saved.length <= 256 ? saved : mistakes.has(id) ? mistakePosition(mistakes.get(id)) : null];
-  }).filter(([,key]) => key));
-};
-import {wdlPercentages,variationText} from './analysis-display.js';
 import { Chess } from 'chess.js';
-import { positionKey, importPgn, backsolve, reviewCard, exportPgn, addMove } from './core.js';
+import { positionKey, importPgn, backsolve, reviewCard, addMove, removeMove } from './core.js';
+import { consolidate, repertoirePgn } from './consolidate.js';
 import { createEngine, getTheory, fetchGames } from './services.js';
 import { exportAnki, exportCsv, download } from './export.js';
 import { startDrill, advanceDrill, drillChoices, chooseDrillReply } from './drill.js';
@@ -16,10 +8,19 @@ import { predictMaia, MAIA_MODEL_BYTES, MAIA_RUNTIME_BYTES, MAIA_RATING } from '
 import { appendArchiveBatch } from './archive-workspace.js';
 import { cloudBase, cloudRequest, DEFAULT_CLOUD_URL } from './cloud-client.js';
 import { mountBoard, miniBoard } from './board.js';
-import { DEFAULTS, validateGraph, validateCards, cleanMistakes, cleanCache, cleanTheory, boundedSettings, cleanProfile } from './validate.js';
-import { detectIdentity, linesForSide, trainingQueue, intervalPreview, contextOf, moveText, streak, coverage, dayKey } from './insights.js';
+import { wdlPercentages, variationText } from './analysis-display.js';
+import { cleanDismissals, recallCards, mistakePosition, buildContextIndex, selectMistakes, archiveOptions } from './repertoire-management.js';
+import { DEFAULTS, EXPORT_DEFAULTS, BOARD_THEMES, validateGraph, validateCards, cleanMistakes, cleanCache, cleanTheory, cleanLog, cleanExportOptions, boundedSettings, cleanProfile } from './validate.js';
+import { detectIdentity, linesForSide, trainingQueue, intervalPreview, moveText, streak, coverage, dayKey, reviewSummary, openingStats } from './insights.js';
 import './style.css';
 
+const dismissalPositions = data => {
+  const mistakes = new Map(cleanMistakes(data.mistakes).map(m => [m.id,m]));
+  return Object.fromEntries(cleanDismissals(data.dismissed).map(id => {
+    const saved = data.dismissedPositions?.[id];
+    return [id, typeof saved === 'string' && saved.length <= 256 ? saved : mistakes.has(id) ? mistakePosition(mistakes.get(id)) : null];
+  }).filter(([,key]) => key));
+};
 const SAMPLE = `[Event "Sample"]\n[White "You"]\n[Black "Rival"]\n[Result "0-1"]\n\n1. e4 e5 2. Nf3 Nc6 3. Bc4 Nd4 4. Nxe5 Qg5 5. Nxf7 Qxg2 6. Rf1 Qxe4+ 7. Be2 Nf3# 0-1\n\n[Event "Sample"]\n[White "Rival"]\n[Black "You"]\n[Result "0-1"]\n\n1. d4 d5 2. c4 e6 3. Nc3 Nf6 4. Bg5 Be7 5. e3 O-O 6. Nf3 h6 7. Bh4 b6 0-1\n\n[Event "Sample"]\n[White "You"]\n[Black "Rival"]\n[Result "1/2-1/2"]\n\n1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 4. c3 Nf6 5. d3 d6 6. O-O O-O 1/2-1/2\n\n[Event "Sample"]\n[White "You"]\n[Black "Rival"]\n[Result "1-0"]\n\n1. e4 e5 2. Nf3 f6 3. Nxe5 fxe5 4. Qh5+ Ke7 5. Qxe5+ Kf7 6. Bc4+ d5 7. Bxd5+ Kg6 8. h4 h5 9. Bxb7 1-0\n\n[Event "Sample"]\n[White "Rival"]\n[Black "You"]\n[Result "1-0"]\n\n1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 Nf6 5. Nc3 g6 6. Be3 Bg7 7. f3 O-O 8. Qd2 Nc6 9. Bc4 Nxd4 10. Bxd4 Be6 1-0`;
 const $ = s => document.querySelector(s);
 /** True while any blocking task OR a background import/analysis owns shared state. */
@@ -32,19 +33,20 @@ const state = {
   view: 'home', graph: blankGraph(), sourceGraph: null, cards: [], mistakes: [], book: null, settings: { ...DEFAULTS }, source: 'masters', draft: '',
   dismissed: [], dismissedPositions: {}, showDismissed: false, leakSort: 'cost', leakSearch: '', leakLimit: 100,
   profile: null, analysisCache: {}, theoryCache: {}, reviewLog: [], grownAt: 0, grownGames: 0,
-  side: 'w', path: [], inspection: null, leaksTab: 'you',
-  trainMode: 'review', reviewId: null, answer: null, session: { done: 0, right: 0 }, drill: null, drillSide: 'w',
+  side: 'w', flipped: false, tree: 'all', path: [], inspection: null, leaksTab: 'you',
+  trainMode: 'review', trainFocus: 'all', reviewId: null, answer: null, hint: false, undo: null, session: { done: 0, right: 0 }, drill: null, drillSide: 'w',
+  gameSearch: '', gameLimit: 60, exportOptions: { ...EXPORT_DEFAULTS }, backupAt: 0, revision: 0, reforge: false,
   busy: false, task: '', controller: null, engine: null, progress: null, notice: '', error: '', storageError: '',
   background: false, backgroundController: null,
   cloudJob: null, maiaAllowed: false, archive: null, autoAnalyseRemote: true, autoAnalysePgn: false,
 };
-let db, board = null;
+let db, board = null, routed = false, stale = false, shown = '', noticeTimer, exported = null;
 
 // ---------- persistence ----------
 const openStore = () => new Promise((resolve, reject) => { const req = indexedDB.open('repertoire-forge', 1); req.onupgradeneeded = () => req.result.createObjectStore('state'); req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
 function snapshot(overrides = {}) {
   return { draft: state.draft, graph: state.graph, sourceGraph: state.sourceGraph, cards: state.cards, mistakes: state.mistakes, book: state.book, settings: state.settings, source: state.source,
-    dismissed: state.dismissed, dismissedPositions: state.dismissedPositions, archive: state.archive, profile: state.profile, analysisCache: state.analysisCache, theoryCache: state.theoryCache, reviewLog: state.reviewLog.slice(-5000), grownAt: state.grownAt, grownGames: state.grownGames, ...overrides };
+    dismissed: state.dismissed, dismissedPositions: state.dismissedPositions, archive: state.archive, profile: state.profile, analysisCache: state.analysisCache, theoryCache: state.theoryCache, reviewLog: state.reviewLog.slice(-5000), grownAt: state.grownAt, grownGames: state.grownGames, exportOptions: state.exportOptions, backupAt: state.backupAt, ...overrides };
 }
 async function persist(overrides) {
   if (!db) throw new Error('IndexedDB is unavailable');
@@ -52,23 +54,45 @@ async function persist(overrides) {
   await new Promise((resolve, reject) => { const tx = db.transaction('state', 'readwrite'); tx.objectStore('state').put(data, 'workspace'); tx.oncomplete = resolve; tx.onerror = () => reject(tx.error); });
 }
 async function save() { try { await persist(); state.storageError = ''; } catch (e) { state.storageError = `Could not save on this device: ${e.message}. Download a backup from Settings.`; renderNotice(); } }
+/** Paint first, then write: a slow disk must never let a late repaint wipe what the user has typed since. */
+function commit() { render(); return save(); }
+/** Recompute only when an argument changes identity: derived data survives the many repaints in between. */
+const memo = compute => { let deps = [], value; return (...next) => { if (next.length !== deps.length || next.some((d, i) => d !== deps[i])) { value = compute(...next); deps = next; } return value; }; };
 
 // ---------- derived data ----------
 const sanOf = (fen, uci) => { try { return new Chess(fen).move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] }).san; } catch { return uci; } };
 const you = () => state.settings.username || state.profile?.username || '';
 const activeCards = () => recallCards(state.cards, state.mistakes, state.dismissed, state.dismissedPositions);
-const queue = () => trainingQueue(activeCards(), { newPerDay: state.settings.newPerDay, introducedToday: state.reviewLog.filter(e => e.fresh && dayKey(e.t) === dayKey()).length });
+const FOCUS = { all: ['Everything', () => true], fix: ['Fixes', c => c.kind === 'fix'], punish: ['Punishments', c => c.kind === 'punish'], w: ['White', c => c.fen.split(' ')[1] === 'w'], b: ['Black', c => c.fen.split(' ')[1] === 'b'] };
+const dueCards = (focus = 'all') => trainingQueue(activeCards().filter(FOCUS[focus][1]), { newPerDay: state.settings.newPerDay, introducedToday: state.reviewLog.filter(e => e.fresh && dayKey(e.t) === dayKey()).length });
+const queue = () => dueCards(state.trainFocus);
 const cardFor = key => state.cards.find(c => c.id === key);
 const mistakeMap = () => new Map(state.mistakes.map(m => [m.id, m]));
 const rootFen = () => state.graph.nodes[state.graph.root]?.fen || START_FEN;
-const sideLines = () => linesForSide((state.graph.lines || []).filter(l => (l.root || state.graph.root) === state.graph.root), state.side, you());
+const consolidated = memo((graph, cards, side, username) => consolidate(graph, cards, { side, username }));
+// `lines.length` is a dependency because a running import appends to the graph in place.
+const tree = (side = state.side) => consolidated(state.graph, state.cards, side, you(), state.graph.lines?.length);
+/** The graph the explorer walks: every analysed line, or the consolidated tree of correct moves. */
+const explored = () => state.tree === 'consolidated' ? tree().graph : state.graph;
+const fromRoot = memo((graph, lines, side, username, root) => { const rooted = (graph.lines || []).filter(l => (l.root || root) === root); return side ? linesForSide(rooted, side, username) : rooted; });
+const sideLines = () => state.tree === 'consolidated' ? fromRoot(tree().graph, 0, '', '', state.graph.root) : fromRoot(state.graph, state.graph.lines?.length, state.side, you(), state.graph.root);
 function pathUcis(path = state.path) {
-  const ucis = []; let previous = state.graph.root;
-  for (const target of path) { const edge = state.graph.nodes[previous]?.edges.find(e => e.to === target); if (!edge) return null; ucis.push(edge.uci); previous = target; }
+  const ucis = [], graph = explored(); let previous = graph.root;
+  for (const target of path) { const edge = graph.nodes[previous]?.edges.find(e => e.to === target); if (!edge) return null; ucis.push(edge.uci); previous = target; }
   return ucis;
 }
 function currentKey() { return state.path.at(-1) || state.graph.root; }
-function currentFen() { return state.graph.nodes[currentKey()]?.fen || rootFen(); }
+function currentFen() { return explored().nodes[currentKey()]?.fen || rootFen(); }
+/** Keep as much of the browsing path as the current tree and colour still contain. */
+function clampPath() {
+  const graph = explored(), ucis = []; let key = graph.root, lines = sideLines();
+  for (const target of state.path) {
+    const edge = graph.nodes[key]?.edges.find(e => e.to === target), depth = ucis.length;
+    if (!edge || !(lines = lines.filter(line => line.moves[depth] === edge.uci)).length) break;
+    ucis.push(edge.uci); key = target;
+  }
+  state.path = state.path.slice(0, ucis.length);
+}
 /** Continuations from the current path that actually occur in (pruned) lines for this side. */
 function continuations() {
   const ucis = pathUcis();
@@ -78,31 +102,44 @@ function continuations() {
     if (!ucis.every((u, i) => line.moves[i] === u) || line.moves.length <= ucis.length) continue;
     const uci = line.moves[ucis.length];
     const entry = counts.get(uci) || { uci, count: 0, refutation: false, mistake: false, manual: false };
-    entry.count++;
+    entry.count += line.count || 1;
     if (line.mistakePly === ucis.length) entry.mistake = line.mistakeBy || true;
     if (line.mistakePly === ucis.length - 1) entry.refutation = true;
     if (line.manual) entry.manual = true;
     counts.set(uci, entry);
   }
-  const node = state.graph.nodes[currentKey()];
+  const node = explored().nodes[currentKey()];
   return [...counts.values()].map(e => ({ ...e, san: node?.edges.find(x => x.uci === e.uci)?.san || sanOf(currentFen(), e.uci), to: node?.edges.find(x => x.uci === e.uci)?.to })).filter(e => e.to).sort((a, b) => b.count - a.count);
 }
 const plural = (n, word, many = word + 's') => `${n} ${n === 1 ? word : many}`;
 /** Positions still to analyse in games added since the last analysis (0 when up to date). */
-const estimatePositions = () => {
-  const source = state.sourceGraph || state.graph, seen = new Set();
-  if (source.games <= state.grownGames) return 0;
+const pendingPositions = memo((source, games, grownGames, maxPly, cache) => {
+  const seen = new Set();
+  if (games <= grownGames) return 0;
+  // Imported lines follow graph edges, so positions are read off the graph without replaying moves.
   for (const line of source.lines || []) {
-    if (line.game !== undefined && line.game < state.grownGames) continue;
-    const chess = new Chess(line.fen || source.nodes[line.root || source.root]?.fen || START_FEN);
-    for (const uci of line.moves.slice(0, state.settings.maxPly)) {
-      const k = positionKey(chess.fen()); if (!state.analysisCache[k]) seen.add(k);
-      try { chess.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] }); } catch { break; }
+    if (line.game !== undefined && line.game < grownGames) continue;
+    let key = line.root || source.root;
+    for (const uci of line.moves.slice(0, maxPly)) {
+      if (!cache[key]) seen.add(key);
+      const edge = source.nodes[key]?.edges.find(e => e.uci === uci);
+      if (!edge) break;
+      key = edge.to;
     }
     if (seen.size > 20000) break;
   }
   return seen.size;
-};
+});
+const estimatePositions = () => { const source = state.sourceGraph || state.graph; return pendingPositions(source, source.games, state.grownGames, state.settings.maxPly, state.analysisCache, state.revision); };
+// A PGN without opening tags still groups usefully by its first move pair, read off the graph.
+const firstMoves = (graph, line) => { const sans = []; let key = line.root || graph.root; for (const uci of line.moves.slice(0, 2)) { const edge = graph.nodes[key]?.edges.find(e => e.uci === uci); if (!edge) break; sans.push(edge.san); key = edge.to; } return moveText(sans, graph.nodes[line.root || graph.root]?.fen) || 'Unclassified'; };
+const openings = memo((source, games, graph, username) => openingStats(source.lines, graph.lines, username, line => firstMoves(source, line)));
+const gameIndex = memo((source, games, graph) => {
+  const list = [], seen = new Set(), analysed = new Map();
+  for (const line of source.lines || []) if (line.game !== undefined && !seen.has(line.game)) { seen.add(line.game); list.push(line); }
+  for (const line of graph.lines || []) if (line.game !== undefined && !line.manual && !analysed.has(line.game)) analysed.set(line.game, line);
+  return { list: list.reverse(), analysed };
+});
 
 // ---------- shell ----------
 const ICONS = {
@@ -123,33 +160,49 @@ const ICONS = {
   download: '<path d="M12 4v12M7 11l5 5 5-5M4 20h16"/>', flame: '<path d="M12 21a6 6 0 0 0 6-6c0-4-3-6-4-10-2 2-3 4-3 6-1-1-2-2-2-4-2 2-3 5-3 8a6 6 0 0 0 6 6z"/>',
   target: '<circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="4"/><circle cx="12" cy="12" r=".6"/>', bolt: '<path d="M13 3 5 13h6l-1 8 8-10h-6z"/>',
   info: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8v.5"/>',
+  share: '<path d="M12 15V3M8 7l4-4 4 4M5 12v7a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-7"/>', undo: '<path d="M9 14 4 9l5-5M4 9h10a6 6 0 0 1 0 12h-3"/>', bulb: '<path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-4 10.5c.7.7 1 1.5 1 2.5h6c0-1 .3-1.8 1-2.5A6 6 0 0 0 12 3z"/>', trash: '<path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"/>',
 };
 const icon = (name, cls = '') => `<svg class="icon ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
 const VIEWS = [['home', 'Home'], ['repertoire', 'Repertoire'], ['leaks', 'Leaks'], ['train', 'Train'], ['games', 'Games']];
 
 function render() {
-  document.documentElement.dataset.theme = state.settings.theme;
-  const due = queue().length, leaks = state.mistakes.filter(m => m.by === 'you').length;
-  const badge = { train: due, leaks };
+  stale = false;
+  const root = document.documentElement;
+  root.dataset.theme = state.settings.theme; root.dataset.board = state.settings.boardTheme;
+  // Each section has an address: Back and Forward move between sections and a reload stays put.
+  // (Embedded shells that refuse history changes simply keep one address.)
+  if (location.hash !== '#/' + state.view) try { history[routed ? 'pushState' : 'replaceState'](null, '', '#/' + state.view); } catch { /* address unchanged */ }
+  routed = true;
+  document.title = `${VIEWS.find(([id]) => id === state.view)[1]} · Repertoire Forge`;
+  const badge = { train: dueCards().length, leaks: state.mistakes.filter(m => m.by === 'you' && !state.dismissed.includes(m.id)).length };
   $('#app').innerHTML = `
   <div class="shell">
     <aside class="rail">
-      <a class="brand" href="./" aria-label="Repertoire Forge home">${logo()}<span>Repertoire<br><b>Forge</b></span></a>
+      <a class="brand" href="#/home" data-view="home" aria-label="Repertoire Forge home">${logo()}<span>Repertoire<br><b>Forge</b></span></a>
       <nav class="nav" aria-label="Sections">${VIEWS.map(([id, label]) => `<button type="button" data-view="${id}" class="${state.view === id ? 'active' : ''}" aria-current="${state.view === id ? 'page' : 'false'}">${icon(id)}<span>${label}</span>${badge[id] ? `<em class="count" aria-label="${badge[id]} ${id === 'train' ? 'due' : 'leaks'}">${badge[id] > 99 ? '99+' : badge[id]}</em>` : ''}</button>`).join('')}</nav>
       <div class="rail-foot">
         ${state.profile ? `<div class="who" title="${esc(state.profile.platform === 'lichess' ? 'Lichess' : 'Chess.com')}"><span class="avatar">${esc(state.profile.username[0].toUpperCase())}</span><span>${esc(state.profile.username)}</span></div>` : ''}
-        <button type="button" class="ghost-icon" data-action="settings" aria-label="Settings">${icon('gear')}</button>
+        <button type="button" class="ghost-icon" data-action="export-dialog" aria-label="Export" title="Export">${icon('share')}</button>
+        <button type="button" class="ghost-icon" data-action="settings" aria-label="Settings" title="Settings">${icon('gear')}</button>
         <button type="button" class="link reset-link" data-action="reset" ${occupied() ? 'disabled' : ''}>Reset workspace</button>
       </div>
     </aside>
-    <main id="main" data-page="${state.view}">
+    <main id="main" data-page="${state.view}" class="${shown === state.view ? '' : 'enter'}">
       ${state.busy || state.background ? taskBar() : ''}
-      <div id="notification" aria-live="polite"></div>
       ${({ home: viewHome, repertoire: viewRepertoire, leaks: viewLeaks, train: viewTrain, games: viewGames })[state.view]()}
     </main>
+    <div id="notification" aria-live="polite"></div>
   </div>
   ${dialogs()}`;
+  shown = state.view;
   renderNotice(); bind(); mountViewBoard();
+}
+const interacting = () => Boolean(document.querySelector('dialog[open]')) || /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '');
+/** Repaint after background work, but never pull a dialog or a half-typed field from under the user. */
+function refresh() {
+  if (!interacting()) return render();
+  stale = true;
+  paintTaskbar(); renderNotice();
 }
 function logo() {
   return '<svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><path d="M5 23h22l-2 4H7z" fill="var(--ink)"/><path d="M9 21c0-6 3-9 7-12 1.5-1.2 2-3 2-5 3 2 5 5 5 9 0 4-2 6-3 8z" fill="var(--steel)"/><circle cx="16.5" cy="11.5" r="1.3" fill="var(--paper)"/><path d="M23 6l3-2M25 9l3-1" stroke="var(--ember)" stroke-width="1.8" stroke-linecap="round"/></svg>';
@@ -160,7 +213,12 @@ function taskBar() {
   const total = state.progress?.totalLines, done = state.progress?.lines;
   return `<div class="taskbar" role="status"><span class="spinner" aria-hidden="true"></span><div><b>${esc(state.task || 'Working')}</b><span id="progress">${esc(text)}</span>${total ? `<i class="meter"><i style="width:${Math.min(100, (100 * done) / total).toFixed(1)}%"></i></i>` : ''}</div><button type="button" class="link danger" data-action="cancel">Cancel</button></div>`;
 }
-function notify(message, error = false) { state.error = error ? message : ''; state.notice = error ? '' : message; renderNotice(); }
+function notify(message, error = false) {
+  state.error = error ? message : ''; state.notice = error ? '' : message;
+  clearTimeout(noticeTimer);
+  if (!error) noticeTimer = setTimeout(() => { state.notice = ''; renderNotice(); }, 8000);
+  renderNotice();
+}
 function renderNotice() {
   const el = $('#notification'); if (!el) return;
   const error = [state.error, state.storageError].filter(Boolean).join(' ');
@@ -185,7 +243,9 @@ function viewHome() {
         <li>${icon('train')}<b>Train</b><span>Spaced repetition on your positions</span></li>
       </ol>
     </section>`;
-  const q = queue(), cov = coverage(state.cards), top = state.mistakes.filter(m => m.by === 'you').slice(0, 3), slips = state.mistakes.filter(m => m.by === 'opponent');
+  const q = dueCards(), cov = coverage(state.cards), top = state.mistakes.filter(m => m.by === 'you' && !state.dismissed.includes(m.id)).slice(0, 3), slips = state.mistakes.filter(m => m.by === 'opponent');
+  const source = state.sourceGraph || state.graph, played = openings(source, source.games, state.graph, you()), summary = reviewSummary(state.reviewLog, state.cards), busiest = Math.max(1, ...summary.days.map(d => d.count));
+  const days = streak(state.reviewLog), unsaved = state.cards.length && Date.now() - (state.backupAt || state.grownAt) > 14 * 86400000;
   const pending = estimatePositions();
   const missed = slips.reduce((n, m) => n + m.missed, 0), punished = slips.reduce((n, m) => n + m.punished, 0);
   return `
@@ -195,25 +255,38 @@ function viewHome() {
       ${state.profile ? `<button type="button" class="button" data-action="sync" ${occupied() ? 'disabled' : ''}>${icon('sync')}Sync new games</button>` : ''}
     </header>
     <div class="home-grid">
-      ${!state.cards.length || pending ? `<section class="card grow">
+      ${!state.cards.length || pending || state.reforge ? `<section class="card grow">
         <div>${icon('flame', 'big')}</div>
-        <div><h2>${state.cards.length ? 'New games to forge' : 'Forge your repertoire'}</h2><p>${pending ? `About ${plural(pending, 'position')} to analyse${state.cards.length ? ' from your latest games' : ''}. You can keep using the app while it runs.` : 'Everything is analysed.'}</p></div>
-        <button type="button" class="button primary" data-action="grow" ${occupied() || !pending ? 'disabled' : ''}>${icon('bolt')}${state.cards.length ? 'Analyse new games' : 'Start'}</button></section>` : ''}
+        <div><h2>${pending && state.cards.length ? 'New games to forge' : state.cards.length ? 'Repertoire out of date' : 'Forge your repertoire'}</h2><p>${pending ? `About ${plural(pending, 'position')} to analyse${state.cards.length ? ' from your latest games' : ''}. You can keep using the app while it runs.` : state.reforge ? 'Your settings or lines changed since the last analysis. Positions already analysed are reused, so this is quick.' : 'Everything is analysed.'}</p></div>
+        <button type="button" class="button primary" data-action="grow" ${occupied() || !(pending || state.reforge) ? 'disabled' : ''}>${icon('bolt')}${pending && state.cards.length ? 'Analyse new games' : state.cards.length ? 'Analyse again' : 'Start'}</button></section>` : ''}
       <section class="card train-cta ${q.length ? '' : 'calm'}">
         <h2>${q.length ? `${q.length} position${q.length === 1 ? '' : 's'} to train` : state.cards.length ? 'All caught up' : 'Training starts after analysis'}</h2>
         <p>${q.length ? `${plural(q.filter(c => c.kind === 'fix').length, 'fix', 'fixes')} · ${plural(q.filter(c => c.kind === 'punish').length, 'punishment')} · ${plural(q.filter(c => c.kind === 'move' || !c.kind).length, 'line move')}` : state.cards.length ? `Next review ${esc(nextDue())}.` : 'Your mistakes become your first lessons.'}</p>
-        <div class="row"><button type="button" class="button primary" data-action="start-review" ${q.length ? '' : 'disabled'}>${icon('play')}Train now</button>${streak(state.reviewLog) ? `<span class="streak">${icon('flame')}${plural(streak(state.reviewLog), 'day')} in a row</span>` : ''}</div>
+        <div class="row"><button type="button" class="button primary" data-action="start-review" ${q.length ? '' : 'disabled'}>${icon('play')}Train now</button>${state.cards.length ? '<button type="button" class="button" data-train="drill">Play lines</button>' : ''}${days ? `<span class="streak">${icon('flame')}${plural(days, 'day')} in a row</span>` : ''}</div>
       </section>
       <section class="card sides">
         <h2>Repertoire</h2>
-        ${['w', 'b'].map(side => `<button type="button" class="side" data-side-open="${side}"><img src="./pieces/${side}k.svg" alt=""><span><b>${side === 'w' ? 'White' : 'Black'}</b><small>${plural(cov[side].positions, 'position')} · ${plural(cov[side].fixes, 'fix', 'fixes')}</small></span>${icon('next')}</button>`).join('')}
+        ${['w', 'b'].map(side => `<button type="button" class="side" data-side-open="${side}"><img src="./pieces/${side}k.svg" alt=""><span><b>${side === 'w' ? 'White' : 'Black'}</b><small>${plural(cov[side].positions, 'position')} · ${plural(cov[side].fixes, 'fix', 'fixes')} · ${plural(cov[side].punish, 'punishment')}</small></span>${icon('next')}</button>`).join('')}
+        ${state.cards.length ? `<button type="button" class="link" data-action="export-dialog">${icon('share')}Export as PGN, Anki or CSV</button>` : ''}
       </section>
+      ${state.cards.length ? `<section class="card progress-card">
+        <header class="row-between"><h2>Progress</h2><span class="fine">last ${summary.days.length} days</span></header>
+        <div class="spark" role="img" aria-label="${summary.reviews} reviews in the last ${summary.days.length} days">${summary.days.map(d => `<i class="${d.count ? '' : 'none'}" style="height:${Math.max(4, Math.round(100 * d.count / busiest))}%" title="${esc(d.key)}: ${plural(d.count, 'review')}"></i>`).join('')}</div>
+        <dl class="stats"><div><dt>Reviews</dt><dd>${summary.reviews}</dd></div><div><dt>Recall</dt><dd>${summary.recall === null ? '–' : Math.round(100 * summary.recall) + '%'}</dd></div><div><dt>Streak</dt><dd>${days} d</dd></div><div><dt>Known well</dt><dd>${summary.mature}<small>/${state.cards.length}</small></dd></div></dl>
+        <div class="stages" role="img" aria-label="${summary.fresh} new, ${summary.learning} learning, ${summary.mature} known well">${[['fresh', 'new'], ['learning', 'learning'], ['mature', 'known well']].map(([k, label]) => summary[k] ? `<i class="${k}" style="flex-grow:${summary[k]}" title="${summary[k]} ${label}"></i>` : '').join('')}</div>
+        <p class="fine">${summary.fresh} new · ${summary.learning} learning · ${summary.mature} known well (next review three weeks or more away)</p>
+      </section>
+      <section class="card openings-card">
+        <header class="row-between"><h2>Openings you play</h2><span class="fine">win / draw / loss</span></header>
+        ${played.length ? `<ul class="opening-list">${played.slice(0, 6).map(o => { const pct = wdlPercentages({ white: o.wins, draws: o.draws, black: o.losses }); return `<li><img src="./pieces/${o.side}k.svg" alt="${o.side === 'w' ? 'White' : 'Black'}"><span class="name"><b>${esc(o.name)}</b><small>${plural(o.games, 'game')}${o.slips ? ` · you slipped first in ${o.slips}` : ''}</small></span><span class="wdl result-bar" role="img" aria-label="${pct[0]}% won, ${pct[1]}% drawn, ${pct[2]}% lost" title="${o.wins} won · ${o.draws} drawn · ${o.losses} lost">${pct.map((n, i) => `<i class="${['won', 'drew', 'lost'][i]}" style="width:${n}%"></i>`).join('')}</span></li>`; }).join('')}</ul>` : `<p class="muted">${you() ? 'No finished games with your name yet.' : 'Set your username in Settings to see results by opening.'}</p>`}
+      </section>` : ''}
       <section class="card leaks-preview">
         <header class="row-between"><h2>Biggest leaks</h2><button type="button" class="link" data-view="leaks">All leaks</button></header>
         ${top.length ? `<ul class="leak-list compact">${top.map(leakRow).join('')}</ul>` : `<p class="muted">${state.cards.length ? 'No mistakes found within your analysis depth. Nice.' : 'Analyse your games to see where you lose points.'}</p>`}
         ${slips.length ? `<p class="punish-summary">${icon('target')}Opponents slipped ${slips.reduce((n, m) => n + m.count, 0)} times: you punished ${punished}, missed ${missed}. <button type="button" class="link" data-leaks-tab="opponent">See them</button></p>` : ''}
       </section>
-    </div>`;
+    </div>
+    ${unsaved ? `<p class="backup-nudge">${icon('info')}<span>Your work lives only in this browser${state.backupAt ? ` and the last backup is from ${esc(ago(state.backupAt))}` : ' and has never been backed up'}.</span><button type="button" class="link" data-action="backup-now">Download a backup</button></p>` : ''}`;
 }
 function connectForm(compact = false) {
   const p = state.profile || { platform: 'lichess', username: '' };
@@ -234,9 +307,8 @@ function ago(t) {
   return s < 90 ? 'just now' : s < 5400 ? `${Math.round(s / 60)} min ago` : s < 129600 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} days ago`;
 }
 function nextDue() {
-  const reviewed = state.cards.filter(c => c.repetitions || c.lapses || c.reviewed);
-  if (!reviewed.length) return 'tomorrow';
-  const t = Math.min(...reviewed.map(c => c.due)), d = (t - Date.now()) / 3600000;
+  const t = activeCards().reduce((least, c) => c.repetitions || c.lapses || c.reviewed ? Math.min(least, c.due) : least, Infinity), d = (t - Date.now()) / 3600000;
+  if (t === Infinity) return 'tomorrow';
   return d < 1 ? 'within the hour' : d < 24 ? `in ${Math.round(d)} h` : `in ${Math.round(d / 24)} days`;
 }
 
@@ -264,16 +336,17 @@ function leakRow(m) {
     const after = new Chess(m.fen); after.move({ from: m.uci.slice(0, 2), to: m.uci.slice(2, 4), promotion: m.uci[4] });
     thumb = miniBoard(after.fen(), { flipped: after.turn() === 'b', arrows: m.reply ? [{ from: m.reply.slice(0, 2), to: m.reply.slice(2, 4), kind: 'punish', weight: 0.9 }] : [] });
   }
-  return `<li class="leak ${mine ? '' : 'slip'}">
+  const gone = state.dismissed.includes(m.id), named = ctx && !ctx.opening.startsWith('Move prefix');
+  return `<li class="leak ${mine ? '' : 'slip'} ${gone ? 'dismissed' : ''}">
     <button type="button" class="leak-board" data-open-key="${esc(mine ? m.key : childKey(m))}" aria-label="Open position">${thumb}</button>
     <div class="leak-text">
-      <p class="fine">${esc(ctx?.opening || 'Opening context unavailable')} · ${esc(ctx?.variation || 'Variation unavailable')}</p>
+      <p class="fine">${esc(named ? ctx.opening + (ctx.variation.startsWith('Move prefix') ? '' : ' · ' + ctx.variation) : ctx ? 'Opening not named in the PGN' : 'Opening context unavailable')}</p>
       <p class="line">${line ? esc(line) : ctx ? 'Start position' : 'Position context unavailable'}</p>
       ${mine
     ? `<p><span class="tag bad">${esc(m.san)}</span> played ${m.count}× · better <span class="tag good">${esc(m.bestSan)}</span></p>`
     : `<p>They played <span class="tag bad">${esc(m.san)}</span> ${m.count}×${m.replySan ? ` · punish with <span class="tag gold">${esc(m.replySan)}</span>` : ''}</p><p class="fine">${m.punished ? `Punished ${m.punished}` : ''}${m.punished && m.missed ? ' · ' : ''}${m.missed ? `<span class="miss">missed ${m.missed}</span>` : ''}</p>`}
     </div>
-    <div class="leak-side"><b class="loss">${mine ? '−' : '+'}${pawns}</b><small>pawns</small>${m.games[0] ? `<a href="${esc(m.games[0])}" target="_blank" rel="noopener" class="link">game</a>` : ''}<button type="button" class="link" data-practice="${esc(mine ? m.key : childKey(m))}" ${state.dismissed.includes(m.id) ? 'disabled' : ''}>Practise</button><button type="button" class="link" data-dismiss-mistake="${esc(m.id)}">${state.dismissed.includes(m.id) ? 'Reinstate' : 'Dismiss mistake'}</button></div>
+    <div class="leak-side"><b class="loss">${mine ? '−' : '+'}${pawns}</b><small>pawns</small>${m.games[0] ? `<a href="${esc(m.games[0])}" target="_blank" rel="noopener" class="link">game</a>` : ''}<button type="button" class="link" data-practice="${esc(mine ? m.key : childKey(m))}" ${gone ? 'disabled' : ''}>Practise</button><button type="button" class="link" data-dismiss-mistake="${esc(m.id)}">${gone ? 'Reinstate' : 'Dismiss mistake'}</button></div>
   </li>`;
 }
 function childKey(m) { const c = new Chess(m.fen); c.move({ from: m.uci.slice(0, 2), to: m.uci.slice(2, 4), promotion: m.uci[4] }); return positionKey(c.fen()); }
@@ -317,32 +390,38 @@ function viewLeaks() {
 // ---------- Repertoire explorer ----------
 function viewRepertoire() {
   const fen = currentFen(), turn = fen.split(' ')[1], card = cardFor(currentKey()), edges = continuations();
-  const ucis = pathUcis() || [], sans = []; { const c = new Chess(rootFen()); for (const u of ucis) sans.push(c.move({ from: u.slice(0, 2), to: u.slice(2, 4), promotion: u[4] }).san); }
-  const mine = turn === state.side;
+  const ucis = pathUcis() || [], crumbs = []; { const c = new Chess(rootFen()); for (const u of ucis) { const before = c.fen(); crumbs.push(moveText([c.move({ from: u.slice(0, 2), to: u.slice(2, 4), promotion: u[4] }).san], before)); } }
+  const mine = turn === state.side, compact = state.tree === 'consolidated', colour = state.side === 'w' ? 'White' : 'Black';
   const known = you();
   const total = edges.reduce((n, e) => n + e.count, 0) || 1;
-  const mm = mistakeMap();
+  const mm = mistakeMap(), stats = compact ? tree().stats : null;
   return `
-    <header class="page-head"><div><h1>Repertoire</h1><p class="sub">${known ? `Lines you played as ${state.side === 'w' ? 'White' : 'Black'}, cut at the first mistake.` : 'All imported lines, cut at the first mistake. Set your username in Settings to split by colour.'}</p></div>
-      <div class="segmented" role="radiogroup" aria-label="Colour">${['w', 'b'].map(s => `<button type="button" role="radio" aria-checked="${state.side === s}" data-side="${s}"><img src="./pieces/${s}k.svg" alt="">${s === 'w' ? 'White' : 'Black'}</button>`).join('')}</div></header>
+    <header class="page-head"><div><h1>Repertoire</h1><p class="sub">${compact ? `Correct moves only for ${colour}: one move of yours per position, sound replies, no mistakes.` : known ? `Lines you played as ${colour}, cut at the first mistake.` : 'All imported lines, cut at the first mistake. Set your username in Settings to split by colour.'}</p></div>
+      <div class="row"><div class="segmented" role="radiogroup" aria-label="Colour">${['w', 'b'].map(s => `<button type="button" role="radio" aria-checked="${state.side === s}" data-side="${s}"><img src="./pieces/${s}k.svg" alt="">${s === 'w' ? 'White' : 'Black'}</button>`).join('')}</div>
+      <button type="button" class="button" data-action="export-side" aria-label="Export">${icon('share')}<span>Export</span></button></div></header>
     <div class="studio">
       <section class="board-col">
         <div id="board" class="board"></div>
         <div class="board-bar">
-          <div class="nav-buttons">${[['first', 'Start'], ['back', 'Back'], ['next', 'Forward'], ['last', 'End of line']].map(([a, l]) => `<button type="button" class="ghost-icon" data-action="${a}" aria-label="${l}">${icon(a)}</button>`).join('')}</div>
+          <div class="nav-buttons">${[['first', 'Start'], ['back', 'Back'], ['next', 'Forward'], ['last', 'End of line']].map(([a, l]) => `<button type="button" class="ghost-icon" data-action="${a}" aria-label="${l}" title="${l}">${icon(a)}</button>`).join('')}</div>
           <span class="turn" data-testid="position-label">${turn === 'w' ? 'White' : 'Black'} to move</span>
-          <button type="button" class="ghost-icon" data-action="flip" aria-label="Flip board">${icon('flip')}</button>
+          <button type="button" class="ghost-icon" data-action="flip" aria-label="Flip board" title="Flip board (F)">${icon('flip')}</button>
         </div>
       </section>
       <section class="panel">
-        <nav class="crumbs" aria-label="Moves so far"><button type="button" class="crumb" data-crumb="0">Start</button>${sans.map((s, i) => `<button type="button" class="crumb ${i === sans.length - 1 ? 'current' : ''}" data-crumb="${i + 1}">${esc(moveText([s], (() => { const c = new Chess(rootFen()); for (const u of ucis.slice(0, i)) c.move({ from: u.slice(0, 2), to: u.slice(2, 4), promotion: u[4] }); return c.fen(); })()))}</button>`).join('')}</nav>
+        <div class="tree-switch">
+          <div class="segmented" role="radiogroup" aria-label="Tree">${[['all', 'All lines'], ['consolidated', 'Consolidated']].map(([k, l]) => `<button type="button" role="radio" aria-checked="${state.tree === k}" data-tree="${k}" ${k === 'all' || state.cards.length ? '' : 'disabled title="Analyse your games first"'}>${l}</button>`).join('')}</div>
+          <span class="fine">${compact ? `${plural(stats.lines, 'line')} · ${plural(stats.moves, 'move')} · ${plural(stats.fixes, 'fix', 'fixes')} swapped in` : 'With first mistakes and how they are punished'}</span>
+        </div>
+        <nav class="crumbs" aria-label="Moves so far"><button type="button" class="crumb" data-crumb="0">Start</button>${crumbs.map((text, i) => `<button type="button" class="crumb ${i === crumbs.length - 1 ? 'current' : ''}" data-crumb="${i + 1}">${esc(text)}</button>`).join('')}</nav>
         ${card && mine ? yourMoveBlock(card) : ''}
-        <h2 class="panel-title">${mine ? 'In your games' : 'Opponents replied'}</h2>
+        <h2 class="panel-title">${compact ? (mine ? 'Your move' : 'Sound replies you met') : mine ? 'In your games' : 'Opponents replied'}</h2>
         ${edges.length ? `<ul class="replies">${edges.map(e => {
-    const m = mm.get(currentKey() + ':' + e.uci);
+    const m = compact ? null : mm.get(currentKey() + ':' + e.uci);
     const tags = [e.refutation ? `<span class="tag good">${mine ? 'punishes' : 'refutes'}</span>` : '', m ? `<span class="tag bad">${m.by === 'you' ? 'your mistake' : 'mistake'} −${(Math.min(m.loss, 9999) / 100).toFixed(1)}</span>` : '', e.manual ? '<span class="tag">added</span>' : '', card?.uci === e.uci && mine ? `<span class="tag good">repertoire</span>` : ''].join('');
-    return `<li><button type="button" data-to="${esc(e.to)}"><b>${esc(e.san)}</b><span class="freq"><i style="width:${(100 * e.count / total).toFixed(0)}%"></i></span><small>${e.count}×</small>${tags}</button></li>`;
-  }).join('')}</ul>` : `<p class="muted">${state.cards.length ? 'End of this line.' : 'Nothing analysed yet.'} Play a move on the board to add your own.</p>`}
+    return `<li><button type="button" data-to="${esc(e.to)}"><b>${esc(e.san)}</b><span class="freq"><i style="width:${(100 * e.count / total).toFixed(0)}%"></i></span><small>${e.count}×</small>${tags}</button>${e.manual ? `<button type="button" class="ghost-icon" data-remove-move="${esc(e.uci)}" aria-label="Remove ${esc(e.san)}" title="Remove this added move" ${occupied() ? 'disabled' : ''}>${icon('trash')}</button>` : ''}</li>`;
+  }).join('')}</ul>` : `<p class="muted">${compact ? (ucis.length ? 'End of this branch.' : state.cards.length ? 'No correct lines for this colour yet.' : 'Analyse your games to build the consolidated tree.') : `${state.cards.length ? 'End of this line.' : 'Nothing analysed yet.'} Play a move on the board to add your own.`}</p>`}
+        ${compact ? `<p class="fine">${plural(stats.cut, 'game')} stopped before an opponent’s mistake. This view is read-only: switch to All lines to add moves, or export it as PGN.</p>` : ''}
         <details class="deeper" ${state.inspection ? 'open' : ''}>
           <summary>${icon('search')}Look deeper</summary>
           <div class="deeper-actions"><button type="button" class="button small" data-action="evaluate" ${occupied() ? 'disabled' : ''}>Stockfish</button><button type="button" class="button small" data-action="theory" ${occupied() ? 'disabled' : ''}>Opening database</button><button type="button" class="button small" data-action="maia" ${occupied() ? 'disabled' : ''}>Maia (human moves)</button><button type="button" class="button small" data-action="copy-fen">Copy FEN</button></div>
@@ -387,7 +466,7 @@ function insightMarkup() {
 }
 
 // ---------- Train ----------
-function currentReview() { return activeCards().find(c => c.id === state.reviewId) || queue()[0] || null; }
+function currentReview() { return (state.reviewId && activeCards().find(c => c.id === state.reviewId)) || queue()[0] || null; }
 function viewTrain() {
   return `
     <header class="page-head"><div><h1>Train</h1><p class="sub">${state.trainMode === 'review' ? 'Find your repertoire move. Mistakes and punishments come first.' : 'Play your lines against the replies you actually face.'}</p></div>
@@ -395,25 +474,33 @@ function viewTrain() {
     ${state.trainMode === 'review' ? reviewMarkup() : drillMarkup()}`;
 }
 function reviewMarkup() {
-  const c = currentReview(), q = queue();
-  if (!c) return `<div class="empty">${icon('check', 'big')}<h2>${state.cards.length ? 'All caught up' : 'No positions yet'}</h2><p>${state.cards.length ? `Next review ${esc(nextDue())}. ${state.session.done ? `Today: ${state.session.right}/${state.session.done} right.` : ''}` : 'Analyse your games first: each first mistake becomes a position to train.'}</p>${state.cards.length ? '<button type="button" class="button" data-train="drill">Play your lines instead</button>' : '<button type="button" class="button primary" data-view="home">Go to Home</button>'}</div>`;
+  const c = currentReview(), q = queue(), s = state.session;
+  const focus = `<label class="focus">Focus<select id="train-focus">${Object.entries(FOCUS).map(([k, [label]]) => `<option value="${k}" ${state.trainFocus === k ? 'selected' : ''}>${label}</option>`).join('')}</select></label>`;
+  const undo = state.undo ? `<button type="button" class="link" data-action="undo-grade" title="Undo the last grade (U)">${icon('undo')}Undo</button>` : '';
+  if (!c) {
+    const elsewhere = state.trainFocus !== 'all' && dueCards().length;
+    return `<div class="empty">${icon('check', 'big')}<h2>${elsewhere ? 'Nothing due in this focus' : state.cards.length ? 'All caught up' : 'No positions yet'}</h2>
+      <p>${elsewhere ? `${plural(elsewhere, 'position')} are due elsewhere.` : state.cards.length ? `Next review ${esc(nextDue())}.` : 'Analyse your games first: each first mistake becomes a position to train.'}${s.done ? ` This session: ${s.right} of ${s.done} right (${Math.round(100 * s.right / s.done)}%).` : ''}</p>
+      <div class="row">${elsewhere ? '<button type="button" class="button primary" data-focus="all">Review everything</button>' : state.cards.length ? '<button type="button" class="button" data-train="drill">Play your lines instead</button>' : '<button type="button" class="button primary" data-view="home">Go to Home</button>'}${undo}</div></div>`;
+  }
   const turn = c.fen.split(' ')[1], kind = c.kind || 'move', a = state.answer;
   const ctx = context(c.id), line = ctx ? moveText(ctx.sans, ctx.start) : '';
   const preview = a ? intervalPreview(c) : null;
   return `
     <div class="studio train">
       <section class="board-col"><div id="board" class="board"></div>
-        <div class="progress-line"><span>${state.session.done} done · ${q.length} left</span><i class="meter"><i style="width:${(100 * state.session.done / Math.max(1, state.session.done + q.length)).toFixed(0)}%"></i></i></div></section>
+        <div class="progress-line"><div class="row-between"><span>${s.done} done · ${q.length} left</span>${undo}</div><i class="meter"><i style="width:${(100 * s.done / Math.max(1, s.done + q.length)).toFixed(0)}%"></i></i></div></section>
       <section class="panel">
         <div class="prompt kind-${kind}">
           <span class="label">${kind === 'fix' ? 'Fix a leak' : kind === 'punish' ? 'Punish it' : 'Your line'}</span>
           <h2>${a ? (a.revealed ? 'Answer' : a.correct ? 'Correct' : 'Not quite') : `${turn === 'w' ? 'White' : 'Black'} to move`}</h2>
-          <p class="line">${line ? esc(line) : 'Starting position'}</p>
-          ${!a ? `<p>${kind === 'fix' ? `You used to play <span class="tag bad">${esc(c.playedSan || '?')}</span> here.` : kind === 'punish' ? 'Your opponent just made a mistake.' : c.seen ? `You reached this in ${c.seen} game${c.seen === 1 ? '' : 's'}.` : ''} Play your move on the board.</p><button type="button" class="link" data-action="reveal">Show answer</button>`
+          <p class="line" title="${esc(line)}">${line ? esc(line) : 'Starting position'}</p>
+          ${!a ? `<p>${kind === 'fix' ? `You used to play <span class="tag bad">${esc(c.playedSan || '?')}</span> here.` : kind === 'punish' ? 'Your opponent just made a mistake.' : c.seen ? `You reached this in ${c.seen} game${c.seen === 1 ? '' : 's'}.` : ''} Play your move on the board.</p><div class="row"><button type="button" class="link" data-action="reveal">Show answer</button><button type="button" class="link" data-action="hint" ${state.hint ? 'disabled' : ''}>${icon('bulb')}Hint</button></div>`
     : `<div class="answer-line">${a.correct ? icon('check', 'ok') : a.revealed ? icon('eye', 'ok') : icon('x', 'no')}<span>${a.correct || a.revealed ? '' : `You played <b>${esc(a.san)}</b>. `}The move is <b class="san">${esc(c.san)}</b>.</span></div>
-          <p class="fine">${c.source === 'theory' ? 'Book move you play.' : c.source === 'your games' ? 'Your own move from your games.' : `Stockfish’s move${c.loss ? `; ${esc(c.playedSan)} lost ${(c.loss / 100).toFixed(1)} pawns` : ''}.`}</p>
+          <p class="fine">${c.source === 'theory' ? 'Book move you play.' : c.source === 'your games' ? 'Your own move from your games.' : `Stockfish’s move${c.loss ? `; ${esc(c.playedSan)} lost ${(c.loss / 100).toFixed(1)} pawns` : ''}.`} <button type="button" class="link" data-open-key="${esc(c.id)}">Open in Repertoire</button></p>
           <div class="grades" role="group" aria-label="How well did you know it?">${['again', 'hard', 'good', 'easy'].map((g, i) => `<button type="button" data-grade="${g}" class="grade-${g}"><b>${g[0].toUpperCase() + g.slice(1)}</b><small>${esc(preview[g])}</small><kbd>${i + 1}</kbd></button>`).join('')}</div>`}
         </div>
+        ${focus}
       </section>
     </div>`;
 }
@@ -439,11 +526,23 @@ function drillMarkup() {
 }
 
 // ---------- Games ----------
+function gameRow(g, analysed) {
+  const pruned = analysed.get(g.game);
+  const me = you().toLowerCase(), color = g.white?.toLowerCase() === me ? 'w' : g.black?.toLowerCase() === me ? 'b' : null;
+  const outcome = g.result === '1/2-1/2' ? 'draw' : !color || g.result === '*' ? '' : (g.result === '1-0') === (color === 'w') ? 'win' : 'loss';
+  const leak = pruned?.mistakePly !== undefined ? `<span class="tag ${pruned.mistakeBy === 'you' ? 'bad' : 'good'}">${pruned.mistakeBy === 'you' ? 'your slip' : 'their slip'} move ${Math.floor(pruned.mistakePly / 2) + 1}</span>` : '';
+  return `<li><span class="result ${outcome}">${outcome ? outcome[0].toUpperCase() : esc(g.result || '*')}</span><span class="players">${color ? `<img src="./pieces/${color}k.svg" alt="${color === 'w' ? 'White' : 'Black'}">` : ''}<span><b>${esc(g.white || '?')}</b> – <b>${esc(g.black || '?')}</b>${g.opening || g.eco ? `<small>${esc([g.eco, g.opening].filter(Boolean).join(' · '))}</small>` : ''}</span></span>${leak}${pruned ? `<button type="button" class="link" data-open-game="${g.game}">${pruned.mistakePly !== undefined ? 'see slip' : 'see line'}</button>` : ''}${g.gameId ? `<a href="${esc(g.gameId)}" target="_blank" rel="noopener" class="link">open</a>` : ''}</li>`;
+}
+function gamesMarkup() {
+  const source = state.sourceGraph || state.graph, { list, analysed } = gameIndex(source, source.games, state.graph, state.graph.lines?.length);
+  const query = state.gameSearch.trim().toLowerCase();
+  const found = query ? list.filter(g => `${g.white} ${g.black} ${g.eco} ${g.opening} ${g.result}`.toLowerCase().includes(query)) : list;
+  return found.length ? `<ul class="game-list">${found.slice(0, state.gameLimit).map(g => gameRow(g, analysed)).join('')}</ul>
+      <div class="row-between"><p class="fine">Showing ${Math.min(state.gameLimit, found.length)} of ${found.length}${query ? ` matching “${esc(state.gameSearch.trim())}”` : ''}, newest first</p>${found.length > state.gameLimit ? '<button type="button" class="button small" data-action="more-games">Show 200 more</button>' : ''}</div>`
+    : `<p class="muted">${query ? 'No games match that search.' : 'No games yet.'}</p>`;
+}
 function viewGames() {
   const source = state.sourceGraph || state.graph;
-  const games = [], byGame = new Map((state.graph.lines || []).filter(l => l.game !== undefined).map(l => [l.game, l]));
-  for (const line of source.lines || []) if (line.game !== undefined && !games.some(g => g.game === line.game)) games.push(line);
-  const recent = games.slice(-60).reverse();
   const a = archiveOptions(state.archive);
   const speeds = [['bullet', 'Bullet'], ['blitz', 'Blitz'], ['rapid', 'Rapid'], ['classical', 'Classical']];
   return `
@@ -474,21 +573,15 @@ function viewGames() {
       </section>
     </div>
     <section class="card">
-      <header class="row-between"><h2>Imported games</h2>${source.games ? `<button type="button" class="button primary small" data-action="grow" ${occupied() ? 'disabled' : ''}>${icon('bolt')}Analyse</button>` : ''}</header>
-      ${recent.length ? `<ul class="game-list">${recent.map(g => {
-    const pruned = byGame.get(g.game);
-    const me = you().toLowerCase(), color = g.white?.toLowerCase() === me ? 'w' : g.black?.toLowerCase() === me ? 'b' : null;
-    const outcome = g.result === '1/2-1/2' ? 'draw' : !color || g.result === '*' ? '' : (g.result === '1-0') === (color === 'w') ? 'win' : 'loss';
-    const leak = pruned?.mistakePly !== undefined ? `<span class="tag ${pruned.mistakeBy === 'you' ? 'bad' : 'good'}">${pruned.mistakeBy === 'you' ? 'your slip' : 'their slip'} move ${Math.floor(pruned.mistakePly / 2) + 1}</span>` : '';
-    return `<li><span class="result ${outcome}">${outcome ? outcome[0].toUpperCase() : esc(g.result || '*')}</span><span class="players">${color ? `<img src="./pieces/${color}k.svg" alt="${color === 'w' ? 'White' : 'Black'}">` : ''}<b>${esc(g.white || '?')}</b> – <b>${esc(g.black || '?')}</b></span>${leak}${g.gameId ? `<a href="${esc(g.gameId)}" target="_blank" rel="noopener" class="link">open</a>` : ''}</li>`;
-  }).join('')}</ul>` : '<p class="muted">No games yet.</p>'}
+      <header class="row-between"><h2>Imported games</h2><div class="row">${source.games > 8 ? `<label class="sr-only" for="game-search">Search games</label><input id="game-search" type="search" value="${esc(state.gameSearch)}" placeholder="Player, opening or result…">` : ''}${source.games ? `<button type="button" class="button primary small" data-action="grow" ${occupied() ? 'disabled' : ''}>${icon('bolt')}Analyse</button>` : ''}</div></header>
+      <div id="game-results">${gamesMarkup()}</div>
       ${source.warnings?.length ? `<details class="options"><summary>${source.warnings.length} skipped game${source.warnings.length === 1 ? '' : 's'}</summary><ul class="fine">${source.warnings.slice(-30).map(w => `<li>${esc(w)}</li>`).join('')}</ul></details>` : ''}
     </section>`;
 }
 
 // ---------- dialogs ----------
 function dialogs() {
-  const s = state.settings;
+  const s = state.settings, x = state.exportOptions;
   const num = (k, label, min, max, step, hint = '') => `<label>${label}<input name="${k}" type="number" min="${min}" max="${max}" step="${step}" value="${esc(s[k])}" required>${hint ? `<small>${hint}</small>` : ''}</label>`;
   return `
   <dialog id="settings-dialog" class="sheet" aria-label="Settings"><form id="settings-form" method="dialog">
@@ -498,9 +591,11 @@ function dialogs() {
         <h3>Build your repertoire</h3><p>Import PGNs or fetch games by username on Home. Set your username and training colour here, then analyse your games. Sound moves you played become recall cards. The first mistake in each line is kept with its immediate refutation; later moves are pruned. Transpositions share a position.</p>
         <h3>Browse and analyse</h3><p>Repertoire lets you follow and extend lines. Under Look deeper, Stockfish shows three candidate moves with scores, reached depth and continuations up to eight full moves. Increase Stockfish depth here for deeper searches; this takes longer. Scores are from the side-to-move perspective, in pawns; # means mate. Lines are predictions, not guaranteed replies.</p>
         <p>Opening database bars show White wins / draws / Black wins, always in that order, plus game counts and move popularity, like Lichess. These are historical outcomes, not engine win probabilities. The selected Masters, Lichess or custom PGN book supplies the reference. Maia predicts likely human moves, not optimal play.</p>
-        <h3>Train and review</h3><p>Train asks you to play the remembered move. Reveal or try your answer, then grade recall for spaced repetition. Line drills play through the repertoire and stop at exhaustion or a mistake/refutation. Leaks groups mistakes and missed punishments from your games.</p>
+        <h3>Consolidated tree</h3><p>Analysed lines end at the first mistake and its refutation: that is what you train on. The consolidated tree is the clean version of the same repertoire: one move of yours in every position (your sound move, the engine’s fix where you erred, or a move you added by hand), every sound reply you met, and no mistakes. Browse it in Repertoire, or export it as PGN for a study, a coach or another trainer.</p>
+        <h3>Train and review</h3><p>Train asks you to play the remembered move. Reveal or try your answer, then grade recall for spaced repetition. Focus narrows a session to fixes, punishments or one colour. Line drills play through the repertoire and stop at exhaustion or a mistake/refutation. Leaks groups mistakes and missed punishments from your games.</p>
+        <h3>Keyboard</h3><p><kbd>←</kbd> <kbd>→</kbd> step through a line, <kbd>Home</kbd> <kbd>End</kbd> jump to its start or end, <kbd>F</kbd> flips the board. In Train: <kbd>Space</kbd> shows the answer, <kbd>H</kbd> gives a hint, <kbd>1</kbd>–<kbd>4</kbd> grade, <kbd>U</kbd> undoes the last grade.</p>
         <h3>Cloud processing</h3><p>On-device processing is the default. Optional Cloudflare processing sends your public Lichess username and settings to the hosted backend; keep the tab open, or resume the job later in the same tab. It uses bounded, node-limited Stockfish analysis and currently skips no opening theory. Direct Chess.com fetching uses on-device or the native CLI. Free quotas still apply. Restore the downloaded JSON here, then delete the cloud job when finished.</p>
-        <h3>Backups and privacy</h3><p>Your local repertoire and progress live in this browser/device, not an account. Export JSON regularly and restore it to transfer between web and Android. PGN exports lines; Anki and CSV export cards. Importing or syncing more games grows your repertoire; cached analysis can be reused. Clearing site data deletes local work. Cancel preserves the previous repertoire; browser capacity stops keep completed imports.</p>
+        <h3>Backups and privacy</h3><p>Your local repertoire and progress live in this browser/device, not an account. Export JSON regularly and restore it to transfer between web and Android. Export offers the repertoire as PGN (consolidated or with mistakes), and the cards as an Anki deck or CSV. Importing or syncing more games grows your repertoire; cached analysis can be reused. Clearing site data deletes local work. Cancel preserves the previous repertoire; browser capacity stops keep completed imports.</p>
       </details>
       <section><h3>You</h3>
         <label>Your username<input name="username" maxlength="40" value="${esc(s.username)}" placeholder="Name as it appears in your PGNs"><small>Only your moves become repertoire; the other side’s moves become replies to prepare for.</small></label>
@@ -520,15 +615,14 @@ function dialogs() {
       </section>
       <section><h3>Appearance</h3>
         <div class="segmented" role="radiogroup" aria-label="Theme">${['auto', 'light', 'dark'].map(t => `<label><input type="radio" name="theme" value="${t}" ${s.theme === t ? 'checked' : ''}><span>${t[0].toUpperCase() + t.slice(1)}</span></label>`).join('')}</div>
+        <div class="segmented" role="radiogroup" aria-label="Board colours">${BOARD_THEMES.map(t => `<label><input type="radio" name="boardTheme" value="${t}" ${s.boardTheme === t ? 'checked' : ''}><span><i class="swatch" data-board="${t}"></i>${t[0].toUpperCase() + t.slice(1)}</span></label>`).join('')}</div>
       </section>
       <section><h3>Your data</h3>
         <p class="fine">Everything stays in this browser. Back up regularly: clearing site data deletes it.</p>
         <div class="data-buttons">
           <button type="button" class="button small" data-action="backup">${icon('download')}Backup (JSON)</button>
           <label class="button small" for="restore-file">${icon('upload')}Restore<input id="restore-file" type="file" accept=".json" class="sr-only"></label>
-          <button type="button" class="button small" data-action="export-pgn">PGN</button>
-          <button type="button" class="button small" data-action="export-anki" ${state.cards.length ? '' : 'disabled'}>Anki deck</button>
-          <button type="button" class="button small" data-action="export-csv" ${state.cards.length ? '' : 'disabled'}>CSV</button>
+          <button type="button" class="button small" data-action="export-dialog">${icon('share')}Export PGN, Anki, CSV…</button>
         </div>
         <button type="button" class="link danger" data-action="reset">Delete games, repertoire and progress</button>
       </section>
@@ -536,13 +630,39 @@ function dialogs() {
     </div>
     <footer><button type="button" class="button" data-action="close-dialog">Cancel</button><button type="submit" class="button primary">Save</button></footer>
   </form></dialog>
+  <dialog id="export-dialog" class="sheet" aria-label="Export"><form id="export-form" method="dialog">
+    <header><h2>Export</h2><button type="button" class="ghost-icon" data-action="close-dialog" aria-label="Close">${icon('x')}</button></header>
+    <div class="sheet-body">
+      <section><h3>Repertoire as PGN</h3>
+        <div class="choice" role="radiogroup" aria-label="Content">
+          <label><input type="radio" name="content" value="consolidated" ${x.content === 'consolidated' ? 'checked' : ''}><span><b>Consolidated tree</b><small>Correct moves only: your move in every position and the sound replies you met. No mistakes, no refutations. The quick way into a study or another trainer.</small></span></label>
+          <label><input type="radio" name="content" value="full" ${x.content === 'full' ? 'checked' : ''}><span><b>Analysed lines</b><small>Every line up to its first mistake and the move that punishes it.</small></span></label>
+        </div>
+        <div class="form-grid">
+          <label>Colour<select name="side">${[['both', 'White and Black'], ['w', 'White'], ['b', 'Black']].map(([k, l]) => `<option value="${k}" ${x.side === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+          <label>Layout<select name="layout">${[['tree', 'One game with variations'], ['lines', 'One game per line']].map(([k, l]) => `<option value="${k}" ${x.layout === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+          <label data-consolidated>Replies met at least<input name="minReplies" type="number" min="1" max="1000" step="1" value="${esc(x.minReplies)}"><small>Raise it to leave out replies you rarely face.</small></label>
+          <label class="check" data-consolidated><input type="checkbox" name="annotate" ${x.annotate ? 'checked' : ''}>Comment each fix with the move it replaces</label>
+        </div>
+        <p class="fine" id="export-stats" role="status"></p>
+        <pre id="export-preview" class="pgn-preview" tabindex="0" aria-label="PGN preview"></pre>
+        <div class="row"><button type="button" class="button primary" data-action="export-pgn">${icon('download')}Download PGN</button><button type="button" class="button" data-action="export-copy">Copy</button></div>
+      </section>
+      <section><h3>Cards</h3>
+        <p class="fine">${plural(activeCards().length, 'position')} with your move, for spaced repetition elsewhere.</p>
+        <div class="row"><button type="button" class="button small" data-action="export-anki" ${state.cards.length ? '' : 'disabled'}>Anki deck</button><button type="button" class="button small" data-action="export-csv" ${state.cards.length ? '' : 'disabled'}>CSV</button></div>
+      </section>
+      <p class="fine">For a complete copy of your games, repertoire and review progress, use Backup in Settings.</p>
+    </div>
+  </form></dialog>
   <dialog id="maia-dialog" class="mini" aria-label="Maia predictions"><h2>Load Maia?</h2><p>About ${Math.round((MAIA_MODEL_BYTES + MAIA_RUNTIME_BYTES) / 1_000_000)} MB, downloaded once, then it predicts human moves on this device. Popularity, not quality.</p><div class="row end"><button type="button" class="button" data-action="close-dialog">Cancel</button><button type="button" class="button primary" data-action="load-maia">Load Maia</button></div></dialog>`;
 }
 
 // ---------- board per view ----------
 function mountViewBoard() {
   const el = $('#board');
-  if (!el) { board = null; return; }
+  board = null;
+  if (!el) return;
   let options;
   if (state.view === 'repertoire') {
     const fen = currentFen(), turn = fen.split(' ')[1], card = cardFor(currentKey()), arrows = [];
@@ -554,31 +674,43 @@ function mountViewBoard() {
       for (const e of edges.slice(0, 4)) arrows.push({ from: e.uci.slice(0, 2), to: e.uci.slice(2, 4), kind: 'reply', weight: 0.3 + 0.7 * e.count / max });
     }
     const ucis = pathUcis() || [], lastUci = ucis.at(-1);
-    options = { fen, flipped: state.side === 'b', interactive: !occupied(), arrows, last: lastUci ? { from: lastUci.slice(0, 2), to: lastUci.slice(2, 4) } : null, onMove: addOwnMove };
+    options = { fen, flipped: (state.side === 'b') !== state.flipped, interactive: !occupied() && state.tree === 'all', arrows, last: lastUci ? { from: lastUci.slice(0, 2), to: lastUci.slice(2, 4) } : null, onMove: addOwnMove };
   } else if (state.view === 'train' && state.trainMode === 'review') {
     const c = currentReview(); if (!c) return;
     const a = state.answer, arrows = [];
     if (a) { arrows.push({ from: c.uci.slice(0, 2), to: c.uci.slice(2, 4), kind: 'good', weight: 1 }); if (!a.correct && a.uci) arrows.push({ from: a.uci.slice(0, 2), to: a.uci.slice(2, 4), kind: 'bad', weight: 0.5 }); }
-    options = { fen: c.fen, flipped: c.fen.split(' ')[1] === 'b', interactive: !a, arrows, onMove: answerReview };
+    options = { fen: c.fen, flipped: c.fen.split(' ')[1] === 'b', interactive: !a, arrows, marks: state.hint && !a ? { [c.uci.slice(0, 2)]: 'hint' } : {}, onMove: answerReview };
   } else if (state.view === 'train') {
     const d = state.drill, fen = d?.fen || rootFen(), arrows = [];
     if (d?.outcome && d.expected?.length) for (const u of d.expected) arrows.push({ from: u.slice(0, 2), to: u.slice(2, 4), kind: 'good', weight: 0.8 });
     const last = d?.moves.at(-1)?.uci;
     options = { fen, flipped: (d?.side || state.drillSide) === 'b', interactive: Boolean(d && !d.outcome && d.turn === d.side) && !occupied(), arrows, last: last ? { from: last.slice(0, 2), to: last.slice(2, 4) } : null, onMove: drillMove };
   }
-  board = options ? mountBoard(el, options) : null;
+  if (options) board = mountBoard(el, options);
 }
 
 // ---------- actions ----------
 async function addOwnMove(uci) {
   try {
-    const key = currentKey();
+    const key = currentKey(), known = continuations().find(e => e.uci === uci);
+    if (known) { state.path.push(known.to); state.inspection = null; return render(); }
     state.graph = addMove(state.graph, key, uci);
     state.sourceGraph = preserveManualPath(state.graph, key, uci);
     const edge = state.graph.nodes[key].edges.find(e => e.uci === uci);
-    state.path.push(edge.to); state.inspection = null;
-    await save(); render();
+    state.path.push(edge.to); state.inspection = null; state.reforge = state.cards.length > 0;
+    await commit();
     notify(`Added ${edge.san} to your repertoire. Analyse again to check it with Stockfish.`);
+  } catch (e) { notify(e.message, true); }
+}
+async function removeOwnMove(uci) {
+  try {
+    const key = currentKey(), san = sanOf(currentFen(), uci);
+    state.graph = removeMove(state.graph, key, uci);
+    // The games archive holds its own copy of the addition, unless the position only exists after analysis.
+    if (state.sourceGraph) try { state.sourceGraph = removeMove(state.sourceGraph, key, uci); } catch { /* not in the archive */ }
+    state.inspection = null;
+    await commit();
+    notify(`Removed ${san}.`);
   } catch (e) { notify(e.message, true); }
 }
 function preserveManualPath(graph, key, uci) {
@@ -597,7 +729,7 @@ function preserveManualPath(graph, key, uci) {
 async function answerReview(uci) {
   const c = currentReview(); if (!c || state.answer) return;
   state.reviewId = c.id;
-  state.answer = { uci, san: sanOf(c.fen, uci), correct: uci === c.uci };
+  state.answer = { uci, san: sanOf(c.fen, uci), correct: uci === c.uci }; state.hint = false;
   render();
   $('.prompt')?.scrollIntoView?.({ block: 'nearest', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
 }
@@ -606,9 +738,10 @@ async function grade(g) {
   const fresh = !c.repetitions && !c.lapses && !c.reviewed;
   state.cards = state.cards.map(x => x.id === c.id ? { ...reviewCard(x, g), reviewed: true } : x);
   state.reviewLog.push({ t: Date.now(), id: c.id, grade: g, correct: state.answer.correct, fresh });
-  state.session.done++; if (state.answer.correct) state.session.right++;
-  state.answer = null; state.reviewId = null;
-  await save(); render();
+  state.undo = { card: c, right: state.answer.correct ? 1 : 0 };
+  state.session.done++; state.session.right += state.undo.right;
+  state.answer = null; state.reviewId = null; state.hint = false;
+  await commit();
 }
 function drillMove(uci) {
   try {
@@ -639,8 +772,8 @@ async function importText(text, isBook = false, duringTask = false) {
     let identity = '';
     if (!isBook) { state.sourceGraph = result; state.graph = state.cards.length ? state.graph : result; identity = adoptIdentity(result); }
     state.draft = isBook ? state.draft : '';
-    contextCache.clear();
-    await save(); render();
+    contextCache.clear(); state.revision++;
+    await commit();
     notify(isBook ? `Book loaded: ${plural(result.games, 'game')}.` : `Added ${plural(result.games - before.games, 'game')}.${result.warnings?.length ? ` ${result.warnings.length} skipped.` : ''}${identity} Analyse them to grow your repertoire.`);
     return true;
   } catch (e) { notify(`Import failed: ${e.message}`, true); }
@@ -658,7 +791,7 @@ async function task(label, fn) {
   state.busy = true; state.task = label; state.controller = new AbortController(); state.progress = null; state.error = ''; render();
   try { await fn(state.controller.signal); }
   catch (e) { notify(state.controller?.signal.aborted ? 'Cancelled. Nothing was lost; analysed positions are remembered.' : e.message, true); }
-  finally { state.engine?.close(); state.engine = null; state.busy = false; state.controller = null; render(); }
+  finally { state.engine?.close(); state.engine = null; state.busy = false; state.controller = null; state.revision++; refresh(); }
 }
 // Long-running jobs (archive import, analysis) run in the background: the user can keep
 // browsing and training existing cards while they work. Engine-based actions and anything
@@ -669,13 +802,18 @@ async function backgroundTask(label, fn) {
   const signal = state.backgroundController.signal;
   try { await fn(signal); return true; }
   catch (e) { notify(signal.aborted ? 'Cancelled. Everything processed so far is kept.' : e.message, true); return false; }
-  finally { state.engine?.close(); state.engine = null; state.background = false; state.backgroundController = null; state.task = ''; state.progress = null; render(); }
+  finally { state.engine?.close(); state.engine = null; state.background = false; state.backgroundController = null; state.task = ''; state.progress = null; state.revision++; refresh(); }
+}
+function paintTaskbar() {
+  const bar = $('.taskbar');
+  if (!bar) return;
+  if (!occupied()) return bar.remove();
+  bar.outerHTML = taskBar();
+  $('.taskbar [data-action="cancel"]').onclick = () => runAction('cancel');
 }
 function updateProgress(p) {
   state.progress = typeof p === 'string' ? p : { ...state.progress, ...p };
-  const bar = $('.taskbar');
-  if (bar) bar.outerHTML = taskBar();
-  $('[data-action="cancel"]')?.addEventListener('click', () => runAction('cancel'));
+  paintTaskbar();
 }
 async function engine(signal) {
   if (state.engine) return state.engine;
@@ -708,8 +846,9 @@ async function grow() {
     const old = new Map(state.cards.map(c => [c.id, c]));
     state.graph = result.graph;
     state.cards = result.cards.map(c => { const o = old.get(c.id); return o && o.uci === c.uci ? { ...c, due: o.due, interval: o.interval, ease: o.ease, repetitions: o.repetitions, lapses: o.lapses, reviewed: o.reviewed } : c; });
-    state.mistakes = result.mistakes; state.grownAt = Date.now(); state.grownGames = source.games; state.path = []; state.inspection = null; contextCache.clear();
+    state.mistakes = result.mistakes; state.grownAt = Date.now(); state.grownGames = source.games; state.path = []; state.inspection = null; state.undo = null; state.reviewId = null; state.answer = null; state.reforge = false; contextCache.clear();
     await save();
+    navigator.storage?.persist?.().catch(() => {});
     const st = result.stats;
     notify(`Repertoire ready: ${state.cards.length} positions, ${st.yourMistakes} of your mistakes and ${st.opponentMistakes} opponent slips found.`);
   });
@@ -749,10 +888,7 @@ async function importRemote({ platform, username }, sync = false) {
     if (added) { state.sourceGraph = graph; if (!state.cards.length) state.graph = graph; contextCache.clear(); }
     const now = Date.now();
     if (force || now - lastSave > 4000) { lastSave = now; persist().catch(() => {}); }
-    // Never rebuild the DOM out from under an open dialog or a field the user is typing in.
-    const ae = document.activeElement;
-    const interacting = document.querySelector('dialog[open]') || (ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName));
-    if (force || now - lastRender > 1000) { lastRender = now; if (interacting) updateProgress(state.progress); else render(); }
+    if (force || now - lastRender > 1000) { lastRender = now; state.revision++; refresh(); }
   };
   try {
     const result = await fetchGames(platform, username, { maxGames, minMoves, timeControls, since, until, signal,
@@ -774,8 +910,8 @@ async function importRemote({ platform, username }, sync = false) {
     else if (signal.aborted) notify(`Import cancelled. Kept ${added} new game${added === 1 ? '' : 's'} fetched so far.`);
     else notify(`Import stopped: ${error.message} Kept ${added} new game${added === 1 ? '' : 's'} fetched so far.`, true);
   } finally {
-    state.background = false; state.backgroundController = null; state.task = ''; state.progress = null;
-    await save(); render();
+    state.background = false; state.backgroundController = null; state.task = ''; state.progress = null; state.revision++;
+    refresh(); await save();
   }
   if (added && state.autoAnalyseRemote) await grow();
 }
@@ -824,23 +960,74 @@ async function inspectMaia() {
     state.inspection = { ...previous, key, maia, maiaRating: rating };
   });
 }
+/** Validate and sanitise a stored or restored workspace; returns the state it describes without applying it. */
+function workspace(data, settings) {
+  validateGraph(data.graph); if (data.sourceGraph) validateGraph(data.sourceGraph); if (data.book) validateGraph(data.book);
+  const cards = validateCards(data.cards || []), source = data.sourceGraph || data.graph, profile = cleanProfile(data.profile);
+  const merged = boundedSettings({ ...DEFAULTS, ...data.settings, ...settings });
+  return { draft: typeof data.draft === 'string' ? data.draft : '', dismissed: cleanDismissals(data.dismissed), dismissedPositions: dismissalPositions(data), archive: data.archive ? archiveOptions(data.archive) : null,
+    graph: data.graph, sourceGraph: source, cards, book: data.book || null, settings: profile && !merged.username ? { ...merged, username: profile.username } : merged,
+    source: ['masters', 'lichess', 'book', 'none'].includes(data.source) ? data.source : 'masters', mistakes: cleanMistakes(data.mistakes), profile, analysisCache: cleanCache(data.analysisCache),
+    theoryCache: { masters: cleanTheory(data.theoryCache?.masters), lichess: cleanTheory(data.theoryCache?.lichess) }, reviewLog: cleanLog(data.reviewLog),
+    grownAt: Number(data.grownAt) || 0, grownGames: Number.isInteger(data.grownGames) ? data.grownGames : cards.length ? source.games : 0,
+    exportOptions: cleanExportOptions(data.exportOptions), backupAt: Number(data.backupAt) || 0,
+    path: [], inspection: null, reviewId: null, answer: null, undo: null, hint: false, drill: null, tree: 'all', flipped: false, reforge: false, revision: state.revision + 1 };
+}
 async function restore(file) {
   if (occupied()) return;
   try {
     if (file.size > 60 * 1024 * 1024) throw new Error('Backup limit is 60 MB.');
     const data = JSON.parse(await file.text());
     if (data.format !== 'repertoire-forge' || data.version !== 1) throw new Error('Not a supported Repertoire Forge backup.');
-    validateGraph(data.graph); if (data.sourceGraph) validateGraph(data.sourceGraph); if (data.book) validateGraph(data.book);
-    const cards = validateCards(data.cards);
-    const settings = boundedSettings({ ...DEFAULTS, ...(data.settings || {}), cloudUrl: state.settings.cloudUrl });
+    const restored = workspace(data, { cloudUrl: state.settings.cloudUrl });
     if (!confirm('Replace your games, repertoire and review progress with this backup?')) return;
-    Object.assign(state, { dismissed: cleanDismissals(data.dismissed), dismissedPositions: dismissalPositions(data), archive: data.archive ? archiveOptions(data.archive) : null, graph: data.graph, sourceGraph: data.sourceGraph || data.graph, cards, book: data.book || null, settings, mistakes: cleanMistakes(data.mistakes), profile: cleanProfile(data.profile),
-      analysisCache: cleanCache(data.analysisCache), theoryCache: { masters: cleanTheory(data.theoryCache?.masters), lichess: cleanTheory(data.theoryCache?.lichess) },
-      reviewLog: Array.isArray(data.reviewLog) ? data.reviewLog.filter(e => Number.isFinite(e?.t)).map(e => ({ t: e.t, fresh: Boolean(e.fresh), correct: Boolean(e.correct) })) : [], path: [], inspection: null,
-      grownGames: Number.isInteger(data.grownGames) ? data.grownGames : cards.length ? (data.sourceGraph || data.graph).games : 0,
-      source: ['masters', 'lichess', 'book', 'none'].includes(data.source) ? data.source : 'masters' });
-    contextCache.clear(); await save(); render(); notify('Backup restored.');
+    Object.assign(state, restored, { backupAt: Date.now() }); contextCache.clear();
+    await commit(); notify('Backup restored.');
   } catch (e) { notify(`Restore failed: ${e.message}`, true); }
+}
+
+// ---------- export ----------
+const SIDES = { both: ['w', 'b'], w: ['w'], b: ['b'] };
+/** Read the export form, rebuild the PGN and show what the file will contain. */
+function updateExport() {
+  const form = $('#export-form'), d = new FormData(form);
+  const o = state.exportOptions = cleanExportOptions({ ...Object.fromEntries(d), annotate: d.has('annotate') });
+  form.querySelectorAll('[data-consolidated]').forEach(el => { el.hidden = o.content !== 'consolidated'; });
+  let text;
+  try {
+    // Without analysis nothing is known to be correct: there is no consolidated tree to export yet.
+    exported = o.content === 'consolidated' && !state.cards.length ? { pgn: '', stats: {} } : repertoirePgn(state.graph, state.cards, { content: o.content, sides: SIDES[o.side], layout: o.layout, username: you(), minReplies: o.minReplies, annotate: o.annotate });
+    text = !exported.pgn ? (state.cards.length || o.content === 'full' ? 'Nothing to export with these choices.' : 'Analyse your games first: the consolidated tree is built from your repertoire.')
+      : o.content === 'full' ? `${plural(exported.pgn.match(/^\[Event /gm).length, 'game')} · every line up to its first mistake and its refutation.`
+      : Object.entries(exported.stats).map(([side, t]) => `<b>${side === 'w' ? 'White' : 'Black'}</b> ${plural(t.lines, 'line')} · ${plural(t.moves, 'move')} · ${plural(t.positions, 'position')} of yours · ${plural(t.fixes, 'fix', 'fixes')} swapped in · ${plural(t.cut, 'game')} stopped before an opponent’s mistake${t.rare ? ` · ${plural(t.rare, 'rare reply', 'rare replies')} left out` : ''}`).join('<br>');
+  } catch (e) { exported = null; text = esc(e.message); }
+  $('#export-stats').innerHTML = text;
+  $('#export-preview').textContent = exported?.pgn ? exported.pgn.slice(0, 1600) + (exported.pgn.length > 1600 ? '\n…' : '') : '';
+  $('#export-preview').hidden = !exported?.pgn;
+  form.querySelectorAll('[data-action="export-pgn"],[data-action="export-copy"]').forEach(b => { b.disabled = !exported?.pgn; });
+}
+function openExport(side) {
+  document.querySelectorAll('dialog[open]').forEach(d => d.close());
+  if (stale) render();
+  if (side) { state.exportOptions = { ...state.exportOptions, side }; $('#export-form [name="side"]').value = side; }
+  $('#export-dialog').showModal(); updateExport();
+}
+async function copyText(text) {
+  if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(text);
+  // Insecure contexts and older WebViews have no async clipboard.
+  const area = Object.assign(document.createElement('textarea'), { value: text });
+  (document.querySelector('dialog[open]') || document.body).append(area); area.select();
+  const ok = document.execCommand('copy'); area.remove();
+  if (!ok) throw new Error('Copying is not available here.');
+}
+function openGame(game) {
+  const line = gameIndex(state.sourceGraph || state.graph, (state.sourceGraph || state.graph).games, state.graph, state.graph.lines?.length).analysed.get(game);
+  if (!line) return;
+  if ((line.root || state.graph.root) !== state.graph.root) return notify('That game starts from a different position.', true);
+  const me = you().toLowerCase(), path = []; let key = state.graph.root;
+  for (const uci of line.moves.slice(0, line.mistakePly ?? line.moves.length)) { const edge = state.graph.nodes[key]?.edges.find(e => e.uci === uci); if (!edge) break; path.push(key = edge.to); }
+  Object.assign(state, { side: line.black?.toLowerCase() === me ? 'b' : 'w', flipped: false, tree: 'all', path, inspection: null, view: 'repertoire' });
+  render();
 }
 
 function bind() {
@@ -848,30 +1035,42 @@ function bind() {
   if ($('#auto-analyse-pgn')) $('#auto-analyse-pgn').onchange = e => { state.autoAnalysePgn=e.target.checked; };
   if ($('#leak-sort')) $('#leak-sort').onchange = e => { state.leakSort = e.target.value; state.leakLimit = 100; render(); };
   if ($('#leak-search')) $('#leak-search').oninput = e => { const pos=e.target.selectionStart; state.leakSearch=e.target.value; state.leakLimit=100; render(); const input=$('#leak-search'); input.focus(); input.setSelectionRange(pos,pos); };
+  if ($('#game-search')) $('#game-search').oninput = e => { state.gameSearch = e.target.value; state.gameLimit = 60; $('#game-results').innerHTML = gamesMarkup(); };
+  // The game list repaints on its own while searching, so its buttons are handled where they bubble to.
+  if ($('#game-results')) $('#game-results').onclick = e => {
+    const open = e.target.closest('[data-open-game]');
+    if (open) openGame(Number(open.dataset.openGame));
+    else if (e.target.closest('[data-action="more-games"]')) { state.gameLimit += 200; $('#game-results').innerHTML = gamesMarkup(); }
+  };
+  if ($('#train-focus')) $('#train-focus').onchange = e => { Object.assign(state, { trainFocus: e.target.value, reviewId: null, answer: null, hint: false }); render(); };
+  if ($('#export-form')) { $('#export-form').onchange = updateExport; $('#export-form').onsubmit = e => e.preventDefault(); }
+  document.querySelectorAll('[data-focus]').forEach(b => { b.onclick = () => { state.trainFocus = b.dataset.focus; render(); }; });
+  document.querySelectorAll('[data-tree]').forEach(b => { b.onclick = () => { state.tree = b.dataset.tree; state.inspection = null; clampPath(); render(); }; });
+  document.querySelectorAll('[data-remove-move]').forEach(b => { b.onclick = () => removeOwnMove(b.dataset.removeMove); });
   if ($('#show-dismissed')) $('#show-dismissed').onchange = e => { state.showDismissed = e.target.checked; render(); };
   document.querySelectorAll('[data-dismiss-mistake]').forEach(b => { b.onclick = async () => {
     const id = b.dataset.dismissMistake, m = state.mistakes.find(m => m.id === id);
     if (state.dismissed.includes(id)) { state.dismissed = state.dismissed.filter(x => x !== id); delete state.dismissedPositions[id]; }
     else { state.dismissed.push(id); state.dismissedPositions[id] = mistakePosition(m); }
-    state.reviewId = null; state.answer = null; await save(); render();
+    state.reviewId = null; state.answer = null; await commit();
   }; });
   document.querySelectorAll('[data-reinstate-dismissed]').forEach(b => { b.onclick = async () => {
     const id = b.dataset.reinstateDismissed;
     state.dismissed = state.dismissed.filter(x => x !== id); delete state.dismissedPositions[id];
-    state.reviewId = null; state.answer = null; await save(); render();
+    state.reviewId = null; state.answer = null; await commit();
   }; });
-  document.querySelectorAll('button[data-view]').forEach(b => { b.onclick = () => { state.view = b.dataset.view; state.answer = null; window.scrollTo?.(0, 0); render(); }; });
-  document.querySelectorAll('[data-action]').forEach(b => { b.onclick = () => runAction(b.dataset.action); });
+  document.querySelectorAll('[data-view]').forEach(b => { b.onclick = e => { e.preventDefault(); state.view = b.dataset.view; state.answer = null; window.scrollTo?.(0, 0); render(); }; });
+  document.querySelectorAll('[data-action]').forEach(b => { if (!b.closest('#game-results')) b.onclick = () => runAction(b.dataset.action); });
   document.querySelectorAll('[data-to]').forEach(b => { b.onclick = () => { state.path.push(b.dataset.to); state.inspection = null; render(); }; });
   document.querySelectorAll('[data-crumb]').forEach(b => { b.onclick = () => { state.path = state.path.slice(0, Number(b.dataset.crumb)); state.inspection = null; render(); }; });
-  document.querySelectorAll('[data-side]').forEach(b => { b.onclick = () => { state.side = b.dataset.side; state.path = []; state.inspection = null; render(); }; });
-  document.querySelectorAll('[data-side-open]').forEach(b => { b.onclick = () => { state.side = b.dataset.sideOpen; state.path = []; state.view = 'repertoire'; render(); }; });
+  document.querySelectorAll('[data-side]').forEach(b => { b.onclick = () => { Object.assign(state, { side: b.dataset.side, flipped: false, path: [], inspection: null }); render(); }; });
+  document.querySelectorAll('[data-side-open]').forEach(b => { b.onclick = () => { Object.assign(state, { side: b.dataset.sideOpen, flipped: false, path: [], inspection: null, view: 'repertoire' }); render(); }; });
   document.querySelectorAll('[data-leaks-tab]').forEach(b => { b.onclick = () => { state.leaksTab = b.dataset.leaksTab; state.view = 'leaks'; render(); }; });
   document.querySelectorAll('[data-train]').forEach(b => { b.onclick = () => { state.trainMode = b.dataset.train; state.view = 'train'; state.answer = null; render(); }; });
   document.querySelectorAll('[data-drill-side]').forEach(b => { b.onclick = () => { state.drillSide = b.dataset.drillSide; state.drill = null; render(); }; });
   document.querySelectorAll('[data-grade]').forEach(b => { b.onclick = () => grade(b.dataset.grade); });
   document.querySelectorAll('[data-open-key]').forEach(b => { b.onclick = () => openKey(b.dataset.openKey); });
-  document.querySelectorAll('[data-practice]').forEach(b => { b.onclick = () => { const card = activeCards().find(c => c.id === b.dataset.practice); if (!card) return notify('That position is not in your training set (the other colour may be excluded in Settings).', true); state.view = 'train'; state.trainMode = 'review'; state.reviewId = card.id; state.answer = null; render(); }; });
+  document.querySelectorAll('[data-practice]').forEach(b => { b.onclick = () => { const card = activeCards().find(c => c.id === b.dataset.practice); if (!card) return notify('That position is not in your training set (the other colour may be excluded in Settings).', true); Object.assign(state, { view: 'train', trainMode: 'review', reviewId: card.id, answer: null, hint: false }); render(); }; });
   const connect = $('#connect-form');
   if (connect) connect.onsubmit = e => { e.preventDefault(); const d = new FormData(connect); importRemote({ platform: d.get('platform'), username: String(d.get('username')).trim() }); };
   if ($('#pgn')) $('#pgn').oninput = e => { state.draft = e.target.value; };
@@ -889,9 +1088,13 @@ function bind() {
     e.preventDefault();
     try {
       const values = Object.fromEntries(new FormData(sf));
-      state.settings = boundedSettings({ ...values, theme: values.theme || state.settings.theme });
+      const before = state.settings, was = state.source;
+      state.settings = boundedSettings({ ...values, theme: values.theme || before.theme, boardTheme: values.boardTheme || before.boardTheme });
       state.source = values.source;
-      $('#settings-dialog').close(); await save(); render(); notify('Settings saved.');
+      // The repertoire is cut by these: until the next analysis it still reflects the old values.
+      const outdated = state.cards.length > 0 && (was !== state.source || ['username', 'trainSide', 'mistakeCp', 'depth', 'maxPly', 'theoryPlies', 'minTheoryGames', 'maxTheoryDrop'].some(k => before[k] !== state.settings[k]));
+      state.reforge ||= outdated;
+      $('#settings-dialog').close(); await commit(); notify(outdated ? 'Settings saved. Analyse again on Home to apply them to your repertoire.' : 'Settings saved.');
     } catch (error) { notify(error.message, true); }
   };
 }
@@ -902,19 +1105,35 @@ function openKey(key) {
   if (positionKey(c.fen()) !== state.graph.root) return notify('That line starts from a different position.', true);
   const path = [];
   for (const u of ctx.ucis) { c.move({ from: u.slice(0, 2), to: u.slice(2, 4), promotion: u[4] }); path.push(positionKey(c.fen())); }
-  state.side = key.split(' ')[1]; state.path = path; state.inspection = null; state.view = 'repertoire'; render();
+  Object.assign(state, { side: key.split(' ')[1], flipped: false, tree: 'all', path, inspection: null, view: 'repertoire' }); render();
+}
+async function backup() {
+  state.backupAt = Date.now();
+  download(`repertoire-forge-${dayKey()}.json`, JSON.stringify({ format: 'repertoire-forge', version: 1, createdAt: new Date().toISOString(), ...snapshot() }), 'application/json');
+  $('.backup-nudge')?.remove();
+  await save();
 }
 async function runAction(action) {
   const actions = {
     'more-leaks': () => { state.leakLimit += 100; render(); },
     settings: () => $('#settings-dialog').showModal(),
     'close-dialog': () => document.querySelectorAll('dialog[open]').forEach(d => d.close()),
+    'export-dialog': () => openExport(), 'export-side': () => openExport(state.side),
+    'export-copy': async () => { await copyText(exported.pgn); $('#export-stats').textContent = 'PGN copied to the clipboard.'; },
+    hint: () => { state.hint = true; render(); },
+    'undo-grade': async () => {
+      const u = state.undo; if (!u) return;
+      state.cards = state.cards.map(c => c.id === u.card.id ? u.card : c); state.reviewLog.pop();
+      state.session.done--; state.session.right -= u.right;
+      Object.assign(state, { undo: null, reviewId: u.card.id, answer: null, hint: false, view: 'train', trainMode: 'review' });
+      await commit();
+    },
     sample: () => importText(SAMPLE), import: async () => { if (await importText($('#pgn').value) && state.autoAnalysePgn) await grow(); }, grow, cancel: () => { state.controller?.abort(); state.backgroundController?.abort(); state.engine?.close(); state.engine = null; updateProgress('Cancelling…'); },
     sync: () => state.profile && importRemote(state.profile, true),
-    'start-review': () => { state.view = 'train'; state.trainMode = 'review'; state.answer = null; state.reviewId = null; render(); },
-    reveal: () => { const c = currentReview(); if (c) { state.reviewId = c.id; state.answer = { uci: null, san: '', correct: false, revealed: true }; render(); } },
+    'start-review': () => { Object.assign(state, { view: 'train', trainMode: 'review', trainFocus: 'all', answer: null, reviewId: null, hint: false }); render(); },
+    reveal: () => { const c = currentReview(); if (c) { state.reviewId = c.id; state.hint = false; state.answer = { uci: null, san: '', correct: false, revealed: true }; render(); } },
     'start-drill': startDrillSession,
-    flip: () => { state.side = state.side === 'w' ? 'b' : 'w'; render(); },
+    flip: () => { state.flipped = !state.flipped; render(); },
     first: () => { state.path = []; state.inspection = null; render(); },
     back: () => { state.path.pop(); state.inspection = null; render(); },
     next: () => { const e = continuations()[0]; if (e) { state.path.push(e.to); state.inspection = null; render(); } },
@@ -922,43 +1141,43 @@ async function runAction(action) {
     evaluate: () => inspect('evaluate'), theory: () => inspect('theory'),
     maia: () => state.maiaAllowed ? inspectMaia() : $('#maia-dialog').showModal(),
     'load-maia': () => { $('#maia-dialog').close(); state.maiaAllowed = true; return inspectMaia(); },
-    'copy-fen': async () => { await navigator.clipboard.writeText(currentFen()); notify('FEN copied.'); },
+    'copy-fen': async () => { await copyText(currentFen()); notify('FEN copied.'); },
     'resume-cloud': () => task('Cloud processing', signal => continueCloudJob(signal)),
     'delete-cloud': async () => { if (state.cloudJob) { const j = state.cloudJob; await cloudRequest(j.base, `/jobs/${j.id}`, { method: 'DELETE', token: j.token }); state.cloudJob = null; sessionStorage.removeItem('repertoire-cloud-job'); render(); } },
-    'export-pgn': () => download('repertoire.pgn', exportPgn(state.graph), 'application/x-chess-pgn'),
+    'export-pgn': () => { const o = state.exportOptions; download(`repertoire-${{ both: 'both', w: 'white', b: 'black' }[o.side]}-${o.content}.pgn`, exported.pgn, 'application/x-chess-pgn'); },
     'export-csv': () => download('repertoire-cards.csv', exportCsv(activeCards()), 'text/csv'),
     'export-anki': async () => { download('repertoire-forge.apkg', await exportAnki(activeCards()), 'application/octet-stream'); notify('Anki deck downloaded.'); },
-    backup: () => download('repertoire-forge.json', JSON.stringify({ format: 'repertoire-forge', version: 1, createdAt: new Date().toISOString(), ...snapshot() }), 'application/json'),
+    backup, 'backup-now': backup,
     reset: async () => {
       if (occupied() || !confirm('Reset local workspace? This deletes games, repertoire, username, profile, PGN draft, archive filters, dismissals and review progress. Engine settings, theme and reference book are kept. Download a backup first. Any cloud job stays on the server; delete it through Games → Filters and large archives → Delete cloud job.')) return;
-      Object.assign(state, { graph: blankGraph(), sourceGraph: null, cards: [], mistakes: [], path: [], inspection: null, profile: null, draft: '', archive: null, dismissed: [], dismissedPositions: {}, showDismissed: false, leakSearch: '', leakSort: 'cost', leakLimit: 100, analysisCache: {}, theoryCache: {}, reviewLog: [], reviewId: null, answer: null, session: {done:0,right:0}, drill: null, view: 'home', grownGames: 0, grownAt: 0, settings: {...state.settings,username:''} });
-      contextCache.clear(); $('#settings-dialog')?.close(); await save(); render(); notify('Local workspace cleared. Engine settings, theme and book kept. Cloud jobs are unchanged; delete through Games.');
+      Object.assign(state, { graph: blankGraph(), sourceGraph: null, cards: [], mistakes: [], path: [], inspection: null, profile: null, draft: '', archive: null, dismissed: [], dismissedPositions: {}, showDismissed: false, leakSearch: '', leakSort: 'cost', leakLimit: 100, analysisCache: {}, theoryCache: {}, reviewLog: [], reviewId: null, answer: null, hint: false, undo: null, trainFocus: 'all', session: {done:0,right:0}, drill: null, view: 'home', tree: 'all', flipped: false, gameSearch: '', gameLimit: 60, backupAt: 0, grownGames: 0, grownAt: 0, reforge: false, revision: state.revision + 1, settings: {...state.settings,username:''} });
+      contextCache.clear(); $('#settings-dialog')?.close(); await commit(); notify('Local workspace cleared. Engine settings, theme and book kept. Cloud jobs are unchanged; delete through Games.');
     },
   };
   try { await actions[action]?.(); } catch (e) { notify(e.message, true); }
 }
 document.addEventListener('keydown', e => {
-  if (['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName) || document.querySelector('dialog[open]') || e.target.closest?.('[data-square]') && e.key.startsWith('Arrow')) return;
-  if (state.view === 'repertoire' && e.key === 'ArrowLeft') { e.preventDefault(); runAction('back'); }
-  if (state.view === 'repertoire' && e.key === 'ArrowRight') { e.preventDefault(); runAction('next'); }
-  if (state.view === 'train' && state.trainMode === 'review' && state.answer && /^[1-4]$/.test(e.key)) grade(['again', 'hard', 'good', 'easy'][Number(e.key) - 1]);
+  if (e.ctrlKey || e.metaKey || e.altKey || ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName) || document.querySelector('dialog[open]') || e.target.closest?.('[data-square]') && e.key.startsWith('Arrow')) return;
+  const key = e.key.length === 1 ? e.key.toLowerCase() : e.key, onControl = Boolean(e.target.closest?.('button, a, summary'));
+  const action = state.view === 'repertoire' ? { ArrowLeft: 'back', ArrowRight: 'next', Home: 'first', End: 'last', f: 'flip' }[key]
+    : state.view === 'train' && state.trainMode === 'review' ? (state.answer ? null : { ' ': onControl ? null : 'reveal', h: 'hint' }[key]) || { u: 'undo-grade' }[key] : null;
+  if (action) { e.preventDefault(); runAction(action); }
+  else if (state.view === 'train' && state.trainMode === 'review' && state.answer && /^[1-4]$/.test(key)) grade(['again', 'hard', 'good', 'easy'][Number(key) - 1]);
 });
+// Deferred repaints (see refresh) happen as soon as the user lets go: a dialog closes, or a click lands elsewhere.
+document.addEventListener('close', e => { if (e.target.id === 'settings-dialog') $('#settings-form')?.reset(); if (stale && !interacting()) render(); }, true);
+document.addEventListener('click', () => { if (stale && !interacting()) render(); });
+addEventListener('popstate', () => { const view = location.hash.slice(2); if (view !== state.view && VIEWS.some(([id]) => id === view)) { state.view = view; state.answer = null; render(); } });
 
 async function init() {
   try { const j = JSON.parse(sessionStorage.getItem('repertoire-cloud-job')); if (j && typeof j.id === 'string' && typeof j.token === 'string') state.cloudJob = j; } catch { /* none */ }
   try {
     db = await openStore();
     const data = await new Promise((resolve, reject) => { const req = db.transaction('state').objectStore('state').get('workspace'); req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
-    if (data) {
-      validateGraph(data.graph); if (data.sourceGraph) validateGraph(data.sourceGraph); if (data.book) validateGraph(data.book);
-      Object.assign(state, { draft: data.draft || '', dismissed: cleanDismissals(data.dismissed), dismissedPositions: dismissalPositions(data), archive: data.archive ? archiveOptions(data.archive) : null, graph: data.graph, sourceGraph: data.sourceGraph || data.graph, cards: validateCards(data.cards || []), book: data.book || null,
-        settings: boundedSettings({ ...DEFAULTS, ...data.settings }), source: ['masters', 'lichess', 'book', 'none'].includes(data.source) ? data.source : 'masters',
-        mistakes: cleanMistakes(data.mistakes), profile: cleanProfile(data.profile), analysisCache: cleanCache(data.analysisCache),
-        theoryCache: { masters: cleanTheory(data.theoryCache?.masters), lichess: cleanTheory(data.theoryCache?.lichess) },
-        reviewLog: Array.isArray(data.reviewLog) ? data.reviewLog.filter(e => Number.isFinite(e?.t)) : [], grownAt: Number(data.grownAt) || 0, grownGames: Number.isInteger(data.grownGames) ? data.grownGames : (data.cards?.length ? (data.sourceGraph || data.graph).games : 0) });
-      if (state.profile && !state.settings.username) state.settings.username = state.profile.username;
-    }
+    if (data) { Object.assign(state, workspace(data)); contextCache.clear(); }
   } catch (e) { state.storageError = `Local storage unavailable: ${e.message}. Download backups before closing.`; }
+  const view = location.hash.slice(2);
+  if (VIEWS.some(([id]) => id === view)) state.view = view;
   render();
   window.__forgeReady = true;
   if ('serviceWorker' in navigator && import.meta.env.PROD) {

@@ -16,7 +16,7 @@ test('dismiss and reinstate survives reload and filters recall and CSV exports',
  await expect(page.locator('.leak')).toHaveCount(0);
  await page.reload();await page.waitForFunction(()=>window.__forgeReady);
  await page.locator('.nav [data-view="train"]').click();await expect(page.locator('.empty h2')).toHaveText('All caught up');
- await page.getByRole('button',{name:'Settings',exact:true}).click();
+ await page.getByRole('button',{name:'Export',exact:true}).click();
  const dl=page.waitForEvent('download');await page.locator('[data-action="export-csv"]').click();const file=await(await dl).path();
  const fs=await import('node:fs/promises');expect((await fs.readFile(file,'utf8'))).not.toContain('e2e4');
  await page.keyboard.press('Escape');await page.locator('.nav [data-view="leaks"]').click();
