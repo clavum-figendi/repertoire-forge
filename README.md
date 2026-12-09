@@ -17,9 +17,24 @@ A chess repertoire grown from the games you actually play. Import your Lichess o
 4. **Leaks.** Your recurring mistakes ranked by how often they happen times how much they cost, and your opponents' slips with how often you punished or missed them. Every leak opens on the board or goes straight to practice.
 5. **Train.** *Review* shows due positions (fixes and punishments first, then your most frequent lines, with a daily limit for new ones); play the move on the board, then grade Again/Hard/Good/Easy (keys 1–4) with the next interval shown on each button. *Play lines* plays your repertoire against the replies you meet, as often as you met them.
 
-The **Repertoire** view shows White and Black separately: arrows for your move (green), the fix (red for the old move), punishments (gold) and opponents' replies weighted by frequency (blue). Play any move on the board to add it. *Look deeper* runs Stockfish, the Lichess opening explorer or Maia-2 (opt-in, about 106 MB, predicts human moves) on demand.
+The **Repertoire** view shows White and Black separately: arrows for your move (green), the fix (red for the old move), punishments (gold) and opponents' replies weighted by frequency (blue). Play any move on the board to add it; a move you added can be removed again. *Look deeper* runs Stockfish, the Lichess opening explorer or Maia-2 (opt-in, about 106 MB, predicts human moves) on demand.
 
-Settings hold your identity, analysis depth and threshold, opening reference and book, Maia rating, theme, and your data: JSON backup/restore (including review progress and the analysis cache), PGN, Anki `.apkg` and CSV export.
+### The consolidated tree
+
+Analysed lines end at the first mistake and the move that punishes it. That is what you train on, but not what you want to paste into a study or hand to a coach. Switch the Repertoire view to **Consolidated** to see the same repertoire reduced to correct moves:
+
+- one move of yours in every position: a move you added by hand, else your repertoire move (your own sound move, or Stockfish's fix where you erred);
+- every sound reply your opponents played;
+- no mistakes and no refutations: a line stops before an opponent's mistake, and your own mistake is replaced by its fix;
+- every branch ends on a move of yours.
+
+**Export** (the share icon, or the button in the Repertoire view) writes it as PGN: White, Black or both; one game with variations or one game per line; optionally leaving out replies you met fewer than *n* times and commenting each fix with the move it replaces. The analysed lines, with mistakes and refutations, remain available as the other PGN content, next to the Anki `.apkg` and CSV card exports.
+
+![Export](docs/screens/export.png)
+
+Home also shows your review activity and recall for the last two weeks and your results by opening. Every section has its own address, so Back, Forward and reload behave. Keys: arrows, Home and End step through a line, F flips the board; in Train, Space shows the answer, H gives a hint, 1–4 grade and U undoes the last grade.
+
+Settings hold your identity, analysis depth and threshold, opening reference and book, Maia rating, theme and board colours, and your data: JSON backup/restore (including review progress and the analysis cache).
 
 ## Run the web app
 
@@ -28,7 +43,7 @@ Open [Repertoire Forge on GitHub Pages](https://clavum-figendi.github.io/reperto
 From source (Node 22+):
 
     npm ci
-    npm test                  # unit tests (core, insights, archive, drill, export, Maia)
+    npm test                  # unit tests (core, consolidated tree, insights, archive, drill, export, Maia)
     npm run dev
     npm run build             # static site in dist/
     npx playwright test       # browser tests; starts a dev server on :4273 (CHROMIUM_PATH=… to pick a browser)
@@ -56,6 +71,7 @@ The build script uses standard javac/aapt/d8/zipalign/apksigner directly (no Gra
 - Only the first mistake of each game is used: later moves depend on it and would teach positions you should not reach.
 - Canonical position identity uses the first four FEN fields: board, active side, castling and legal en passant. Move counters are not distinct opening cards. Repetition history is not represented by FEN alone.
 - PGN branch expansion/analysis are bounded; invalid games produce warnings. Standard chess only.
+- The consolidated tree is only as correct as the analysis behind it: "correct" means no move lost more than your threshold at your depth. Moves you add by hand are trusted until an analysis marks them as mistakes. Transpositions appear once per move order, as PGN requires.
 - **Maia predictions** are under *Look deeper* in the Repertoire view. The optional first download is about 106 MB. Settings → Maia rating selects the supported 1000–2000+ buckets, defaulting to 2000+. This is not a dedicated grandmaster model and doesn’t replace Stockfish analysis or the drill’s repertoire replies.
 - Public API rate limits, CORS restrictions or outages may block online imports/theory; file import works independently. No credentials requested.
 - Statistical theory sources, licenses and links are listed in SOURCES.md. No copyrighted textbook content is bundled.
