@@ -398,6 +398,15 @@ table.openings { width: 100%; border-collapse: collapse; font-size: 14.5px; }
 .openings td img { width: 20px; height: 20px; vertical-align: -5px; margin-right: 8px; }
 .openings .result-bar { display: flex; min-width: 110px; overflow: hidden; }
 
+.recovery { max-width: 640px; margin: 12vh auto; padding: 0 24px; display: grid; gap: 14px; }
+.recovery h1 { font-size: clamp(30px, 5vw, 44px); line-height: 1.05; }
+.recovery p { color: var(--muted); }
+
+.leak-controls { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; gap: 12px; align-items: end; margin-bottom: 8px; }
+.leak-controls .check { min-height: 44px; white-space: nowrap; }
+.leak-text .fine:empty { display: none; }
+@media (max-width: 720px) { .leak-controls { grid-template-columns: 1fr 1fr; } .leak-controls label:first-child { grid-column: 1 / -1; } }
+
 /* Dropping files */
 .drop-veil { position: fixed; inset: 0; z-index: 60; display: grid; place-content: center; justify-items: center; gap: 8px; padding: 24px; text-align: center; background: color-mix(in srgb, var(--paper) 88%, transparent); outline: 3px dashed var(--steel); outline-offset: -18px; border-radius: 28px; pointer-events: none; }
 .drop-veil[hidden] { display: none; }
