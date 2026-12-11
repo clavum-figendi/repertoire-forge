@@ -11,7 +11,7 @@ import { mountBoard, miniBoard } from './board.js';
 import { wdlPercentages, variationText } from './analysis-display.js';
 import { cleanDismissals, recallCards, mistakePosition, buildContextIndex, selectMistakes, archiveOptions } from './repertoire-management.js';
 import { DEFAULTS, EXPORT_DEFAULTS, BOARD_THEMES, validateGraph, validateCards, cleanMistakes, cleanCache, cleanTheory, cleanLog, cleanExportOptions, boundedSettings, cleanProfile } from './validate.js';
-import { detectIdentity, linesForSide, trainingQueue, intervalPreview, moveText, streak, coverage, dayKey, reviewSummary, openingStats } from './insights.js';
+import { detectIdentity, linesForSide, trainingQueue, intervalPreview, moveText, streak, coverage, dayKey, reviewSummary, openingStats, dueForecast, slipsByMove, hardestCards } from './insights.js';
 import './style.css';
 
 const dismissalPositions = data => {
@@ -26,7 +26,7 @@ const $ = s => document.querySelector(s);
 /** True while any blocking task OR a background import/analysis owns shared state. */
 const occupied = () => state.busy || state.background;
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const START_FEN = new Chess().fen();
+const START_FEN = new Chess().fen(), DEMO_FEN = 'rnbqkb1r/pppp1ppp/5n2/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3';
 function blankGraph() { const key = positionKey(START_FEN); return { version: 1, root: key, nodes: { [key]: { key, fen: START_FEN, visits: 0, edges: [] } }, games: 0, warnings: [], lines: [] }; }
 
 const state = {
@@ -34,13 +34,13 @@ const state = {
   dismissed: [], dismissedPositions: {}, showDismissed: false, leakSort: 'cost', leakSearch: '', leakLimit: 100,
   profile: null, analysisCache: {}, theoryCache: {}, reviewLog: [], grownAt: 0, grownGames: 0,
   side: 'w', flipped: false, tree: 'all', path: [], inspection: null, leaksTab: 'you',
-  trainMode: 'review', trainFocus: 'all', reviewId: null, answer: null, hint: false, undo: null, session: { done: 0, right: 0 }, drill: null, drillSide: 'w',
+  trainMode: 'review', trainFocus: 'all', reviewId: null, answer: null, hint: false, undo: null, cram: null, session: { done: 0, right: 0 }, drill: null, drillSide: 'w', drillTree: 'all', outline: true,
   gameSearch: '', gameLimit: 60, exportOptions: { ...EXPORT_DEFAULTS }, backupAt: 0, revision: 0, reforge: false,
   busy: false, task: '', controller: null, engine: null, progress: null, notice: '', error: '', storageError: '',
   background: false, backgroundController: null,
   cloudJob: null, maiaAllowed: false, archive: null, autoAnalyseRemote: true, autoAnalysePgn: false,
 };
-let db, board = null, routed = false, stale = false, shown = '', noticeTimer, exported = null;
+let db, board = null, routed = false, stale = false, shown = '', noticeTimer, exported = null, branch = [];
 
 // ---------- persistence ----------
 const openStore = () => new Promise((resolve, reject) => { const req = indexedDB.open('repertoire-forge', 1); req.onupgradeneeded = () => req.result.createObjectStore('state'); req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
@@ -164,6 +164,8 @@ const ICONS = {
 };
 const icon = (name, cls = '') => `<svg class="icon ${cls}" viewBox="0 0 24 24" aria-hidden="true">${ICONS[name]}</svg>`;
 const VIEWS = [['home', 'Home'], ['repertoire', 'Repertoire'], ['leaks', 'Leaks'], ['train', 'Train'], ['games', 'Games']];
+// Insights is reached from Home and shares its place in the navigation.
+const PAGES = [...VIEWS, ['insights', 'Insights']], isPage = view => PAGES.some(([id]) => id === view);
 
 function render() {
   stale = false;
@@ -173,13 +175,14 @@ function render() {
   // (Embedded shells that refuse history changes simply keep one address.)
   if (location.hash !== '#/' + state.view) try { history[routed ? 'pushState' : 'replaceState'](null, '', '#/' + state.view); } catch { /* address unchanged */ }
   routed = true;
-  document.title = `${VIEWS.find(([id]) => id === state.view)[1]} · Repertoire Forge`;
+  document.title = `${PAGES.find(([id]) => id === state.view)[1]} · Repertoire Forge`;
+  const at = state.view === 'insights' ? 'home' : state.view;
   const badge = { train: dueCards().length, leaks: state.mistakes.filter(m => m.by === 'you' && !state.dismissed.includes(m.id)).length };
   $('#app').innerHTML = `
   <div class="shell">
     <aside class="rail">
       <a class="brand" href="#/home" data-view="home" aria-label="Repertoire Forge home">${logo()}<span>Repertoire<br><b>Forge</b></span></a>
-      <nav class="nav" aria-label="Sections">${VIEWS.map(([id, label]) => `<button type="button" data-view="${id}" class="${state.view === id ? 'active' : ''}" aria-current="${state.view === id ? 'page' : 'false'}">${icon(id)}<span>${label}</span>${badge[id] ? `<em class="count" aria-label="${badge[id]} ${id === 'train' ? 'due' : 'leaks'}">${badge[id] > 99 ? '99+' : badge[id]}</em>` : ''}</button>`).join('')}</nav>
+      <nav class="nav" aria-label="Sections">${VIEWS.map(([id, label]) => `<button type="button" data-view="${id}" class="${at === id ? 'active' : ''}" aria-current="${at === id ? 'page' : 'false'}">${icon(id)}<span>${label}</span>${badge[id] ? `<em class="count" aria-label="${badge[id]} ${id === 'train' ? 'due' : 'leaks'}">${badge[id] > 99 ? '99+' : badge[id]}</em>` : ''}</button>`).join('')}</nav>
       <div class="rail-foot">
         ${state.profile ? `<div class="who" title="${esc(state.profile.platform === 'lichess' ? 'Lichess' : 'Chess.com')}"><span class="avatar">${esc(state.profile.username[0].toUpperCase())}</span><span>${esc(state.profile.username)}</span></div>` : ''}
         <button type="button" class="ghost-icon" data-action="export-dialog" aria-label="Export" title="Export">${icon('share')}</button>
@@ -189,10 +192,11 @@ function render() {
     </aside>
     <main id="main" data-page="${state.view}" class="${shown === state.view ? '' : 'enter'}">
       ${state.busy || state.background ? taskBar() : ''}
-      ${({ home: viewHome, repertoire: viewRepertoire, leaks: viewLeaks, train: viewTrain, games: viewGames })[state.view]()}
+      ${({ home: viewHome, repertoire: viewRepertoire, leaks: viewLeaks, train: viewTrain, games: viewGames, insights: viewInsights })[state.view]()}
     </main>
     <div id="notification" aria-live="polite"></div>
   </div>
+  <div class="drop-veil" hidden>${icon('upload', 'big')}<b>Drop PGN files to add their games</b><span>A Repertoire Forge backup (.json) is restored instead.</span></div>
   ${dialogs()}`;
   shown = state.view;
   renderNotice(); bind(); mountViewBoard();
@@ -235,13 +239,18 @@ function viewHome() {
         <h1>Your repertoire, forged from your own games.</h1>
         <p class="lead">Bring in the games you actually play. Forge keeps the moves that worked, fixes the ones that didn't, and learns how to punish what your opponents keep getting wrong.</p>
         ${connectForm()}
-        <p class="alt">Or <button type="button" class="link" data-view="games">paste a PGN</button> · <button type="button" class="link" data-action="sample">try sample games</button></p>
+        <p class="alt">Or <button type="button" class="link" data-view="games">paste a PGN</button> · drop PGN files anywhere · <button type="button" class="link" data-action="sample">try sample games</button></p>
       </div>
+      <div class="hero-side">
+      <figure class="hero-demo">${miniBoard(DEMO_FEN, { arrows: [{ from: 'b1', to: 'c3', kind: 'bad', weight: 0.6 }, { from: 'f3', to: 'e5', kind: 'good', weight: 0.9 }] })}
+        <figcaption><span class="label">A leak, fixed</span><span>You keep playing <span class="tag bad">Nc3</span> here. Forge finds it, shows <span class="tag good">Nxe5</span> and trains it until it sticks.</span></figcaption></figure>
       <ol class="steps" aria-label="How it works">
         <li>${icon('download')}<b>Import</b><span>Lichess, Chess.com or PGN</span></li>
         <li>${icon('search')}<b>Find leaks</b><span>Stockfish checks every move until the first mistake</span></li>
         <li>${icon('train')}<b>Train</b><span>Spaced repetition on your positions</span></li>
+        <li>${icon('share')}<b>Export</b><span>A clean tree of correct moves as PGN</span></li>
       </ol>
+      </div>
     </section>`;
   const q = dueCards(), cov = coverage(state.cards), top = state.mistakes.filter(m => m.by === 'you' && !state.dismissed.includes(m.id)).slice(0, 3), slips = state.mistakes.filter(m => m.by === 'opponent');
   const source = state.sourceGraph || state.graph, played = openings(source, source.games, state.graph, you()), summary = reviewSummary(state.reviewLog, state.cards), busiest = Math.max(1, ...summary.days.map(d => d.count));
@@ -270,15 +279,15 @@ function viewHome() {
         ${state.cards.length ? `<button type="button" class="link" data-action="export-dialog">${icon('share')}Export as PGN, Anki or CSV</button>` : ''}
       </section>
       ${state.cards.length ? `<section class="card progress-card">
-        <header class="row-between"><h2>Progress</h2><span class="fine">last ${summary.days.length} days</span></header>
+        <header class="row-between"><h2>Progress</h2><button type="button" class="link" data-view="insights">All insights</button></header>
         <div class="spark" role="img" aria-label="${summary.reviews} reviews in the last ${summary.days.length} days">${summary.days.map(d => `<i class="${d.count ? '' : 'none'}" style="height:${Math.max(4, Math.round(100 * d.count / busiest))}%" title="${esc(d.key)}: ${plural(d.count, 'review')}"></i>`).join('')}</div>
         <dl class="stats"><div><dt>Reviews</dt><dd>${summary.reviews}</dd></div><div><dt>Recall</dt><dd>${summary.recall === null ? '–' : Math.round(100 * summary.recall) + '%'}</dd></div><div><dt>Streak</dt><dd>${days} d</dd></div><div><dt>Known well</dt><dd>${summary.mature}<small>/${state.cards.length}</small></dd></div></dl>
         <div class="stages" role="img" aria-label="${summary.fresh} new, ${summary.learning} learning, ${summary.mature} known well">${[['fresh', 'new'], ['learning', 'learning'], ['mature', 'known well']].map(([k, label]) => summary[k] ? `<i class="${k}" style="flex-grow:${summary[k]}" title="${summary[k]} ${label}"></i>` : '').join('')}</div>
         <p class="fine">${summary.fresh} new · ${summary.learning} learning · ${summary.mature} known well (next review three weeks or more away)</p>
       </section>
       <section class="card openings-card">
-        <header class="row-between"><h2>Openings you play</h2><span class="fine">win / draw / loss</span></header>
-        ${played.length ? `<ul class="opening-list">${played.slice(0, 6).map(o => { const pct = wdlPercentages({ white: o.wins, draws: o.draws, black: o.losses }); return `<li><img src="./pieces/${o.side}k.svg" alt="${o.side === 'w' ? 'White' : 'Black'}"><span class="name"><b>${esc(o.name)}</b><small>${plural(o.games, 'game')}${o.slips ? ` · you slipped first in ${o.slips}` : ''}</small></span><span class="wdl result-bar" role="img" aria-label="${pct[0]}% won, ${pct[1]}% drawn, ${pct[2]}% lost" title="${o.wins} won · ${o.draws} drawn · ${o.losses} lost">${pct.map((n, i) => `<i class="${['won', 'drew', 'lost'][i]}" style="width:${n}%"></i>`).join('')}</span></li>`; }).join('')}</ul>` : `<p class="muted">${you() ? 'No finished games with your name yet.' : 'Set your username in Settings to see results by opening.'}</p>`}
+        <header class="row-between"><h2>Openings you play</h2>${played.length > 6 ? `<button type="button" class="link" data-view="insights">All ${played.length}</button>` : '<span class="fine">win / draw / loss</span>'}</header>
+        ${played.length ? `<ul class="opening-list">${played.slice(0, 6).map(o => `<li><img src="./pieces/${o.side}k.svg" alt="${o.side === 'w' ? 'White' : 'Black'}"><span class="name"><b>${esc(o.name)}</b><small>${plural(o.games, 'game')}${o.slips ? ` · you slipped first in ${o.slips}` : ''}</small></span>${resultBar(o)}</li>`).join('')}</ul>` : `<p class="muted">${you() ? 'No finished games with your name yet.' : 'Set your username in Settings to see results by opening.'}</p>`}
       </section>` : ''}
       <section class="card leaks-preview">
         <header class="row-between"><h2>Biggest leaks</h2><button type="button" class="link" data-view="leaks">All leaks</button></header>
@@ -310,6 +319,58 @@ function nextDue() {
   const t = activeCards().reduce((least, c) => c.repetitions || c.lapses || c.reviewed ? Math.min(least, c.due) : least, Infinity), d = (t - Date.now()) / 3600000;
   if (t === Infinity) return 'tomorrow';
   return d < 1 ? 'within the hour' : d < 24 ? `in ${Math.round(d)} h` : `in ${Math.round(d / 24)} days`;
+}
+
+// ---------- Insights ----------
+const resultBar = o => { const pct = wdlPercentages({ white: o.wins, draws: o.draws, black: o.losses }); return `<span class="wdl result-bar" role="img" aria-label="${pct[0]}% won, ${pct[1]}% drawn, ${pct[2]}% lost" title="${o.wins} won · ${o.draws} drawn · ${o.losses} lost">${pct.map((n, i) => n ? `<i class="${['won', 'drew', 'lost'][i]}" style="flex:${n}"></i>` : '').join('')}</span>`; };
+/** Column chart: one series, or stacked series with a legend. Every column carries its numbers as a tooltip and label. */
+function columns(rows, series, { label, every = 1 }) {
+  const top = Math.max(1, ...rows.map(r => series.reduce((n, [k]) => n + r[k], 0)));
+  return `${series.length > 1 ? `<p class="legend">${series.map(([, name], i) => `<span><i class="s${i + 1}"></i>${name}</span>`).join('')}</p>` : ''}
+    <div class="columns" role="img" aria-label="${esc(rows.map(r => `${label(r)}: ${series.map(([k, name]) => `${r[k]} ${name}`).join(', ')}`).join('; '))}">${rows.map((r, i) => {
+    const sum = series.reduce((n, [k]) => n + r[k], 0);
+    return `<div class="col" title="${esc(`${label(r)}: ${series.map(([k, name]) => `${r[k]} ${name}`).join(', ')}`)}"><span class="value">${sum || ''}</span><span class="stack" style="height:${(100 * sum / top).toFixed(1)}%">${series.map(([k], j) => r[k] ? `<i class="s${j + 1}" style="flex-grow:${r[k]}"></i>` : '').join('')}</span><span class="tick">${i % every ? '' : esc(label(r, true))}</span></div>`;
+  }).join('')}</div>`;
+}
+function viewInsights() {
+  const source = state.sourceGraph || state.graph, played = openings(source, source.games, state.graph, you());
+  const span = 84, activity = reviewSummary(state.reviewLog, state.cards, Date.now(), span), busiest = Math.max(1, ...activity.days.map(d => d.count));
+  const active = activeCards(), forecast = dueForecast(active), slips = slipsByMove(state.mistakes), hardest = hardestCards(active, 6);
+  // Weeks run Monday to Sunday down each column; blank cells pad the first week.
+  const lead = (new Date(activity.days[0].key + 'T12:00').getDay() + 6) % 7, best = activity.days.reduce((a, d) => d.count > a.count ? d : a, activity.days[0]);
+  const short = key => new Date(key + 'T12:00').toLocaleDateString(undefined, { day: 'numeric', month: 'short' });
+  if (!state.cards.length) return `
+    <header class="page-head"><div><h1>Insights</h1><p class="sub">Numbers about your games and your training.</p></div></header>
+    <div class="empty">${icon('target', 'big')}<h2>Nothing to measure yet</h2><p>Import and analyse your games first.</p><button type="button" class="button primary" data-view="home">Go to Home</button></div>`;
+  return `
+    <header class="page-head"><div><h1>Insights</h1><p class="sub">Where your games turn, how your training is going and what comes next.</p></div>
+      <button type="button" class="button" data-view="home">${icon('back')}Home</button></header>
+    <div class="home-grid">
+      <section class="card">
+        <header class="row-between"><h2>Review activity</h2><span class="fine">last 12 weeks</span></header>
+        <div class="heat" role="img" aria-label="${activity.reviews} reviews in the last 12 weeks">${'<i class="pad"></i>'.repeat(lead)}${activity.days.map(d => `<i class="l${d.count ? Math.max(1, Math.ceil(4 * d.count / busiest)) : 0}" title="${esc(short(d.key))}: ${plural(d.count, 'review')}${d.count ? `, ${d.correct} right` : ''}"></i>`).join('')}</div>
+        <p class="legend scale"><span>Less</span>${[0, 1, 2, 3, 4].map(l => `<i class="l${l}"></i>`).join('')}<span>More</span></p>
+        <dl class="stats"><div><dt>Reviews</dt><dd>${activity.reviews}</dd></div><div><dt>Recall</dt><dd>${activity.recall === null ? '–' : Math.round(100 * activity.recall) + '%'}</dd></div><div><dt>Streak</dt><dd>${streak(state.reviewLog)} d</dd></div><div><dt>Best day</dt><dd>${best.count}${best.count ? `<small> ${esc(short(best.key))}</small>` : ''}</dd></div></dl>
+      </section>
+      <section class="card">
+        <header class="row-between"><h2>Coming up</h2><span class="fine">reviews due, next 14 days</span></header>
+        ${forecast.some(d => d.count) ? columns(forecast, [['count', 'due']], { label: (d, tick) => d === forecast[0] ? 'Today' : tick ? String(new Date(d.key + 'T12:00').getDate()) : short(d.key), every: 2 }) : '<p class="muted">No reviewed positions are scheduled in the next two weeks.</p>'}
+        <p class="fine">${plural(activity.fresh, 'new position')} not started yet${activity.fresh ? `, introduced ${state.settings.newPerDay} a day` : ''}. Today includes anything overdue.</p>
+      </section>
+      <section class="card">
+        <header class="row-between"><h2>Where games turn</h2><span class="fine">first mistakes by move number</span></header>
+        ${slips.length ? columns(slips, [['you', 'yours'], ['opponent', 'opponents’']], { label: (r, tick) => `${tick ? '' : 'Move '}${r.move === 20 ? '20+' : r.move}`, every: slips.length > 12 ? 2 : 1 }) : '<p class="muted">No mistakes within your analysis depth.</p>'}
+        <p class="fine">Each game counts once, at its first mistake. A tall early column is where preparation pays most.</p>
+      </section>
+      <section class="card">
+        <header class="row-between"><h2>Hardest positions</h2><span class="fine">forgotten most often</span></header>
+        ${hardest.length ? `<ul class="hard-list">${hardest.map(c => { const ctx = context(c.id); return `<li><button type="button" class="leak-board" data-open-key="${esc(c.id)}" aria-label="Open position">${miniBoard(c.fen, { flipped: c.fen.split(' ')[1] === 'b', arrows: [{ from: c.uci.slice(0, 2), to: c.uci.slice(2, 4), kind: 'good', weight: 0.9 }] })}</button><span class="name"><b>${esc(c.san)}</b><small>${esc(ctx ? moveText(ctx.sans, ctx.start) || 'Start position' : '')}</small></span><span class="fine">forgotten ${c.lapses}×</span><button type="button" class="link" data-practice="${esc(c.id)}">Practise</button></li>`; }).join('')}</ul>` : '<p class="muted">Nothing forgotten so far. Positions you grade “Again” show up here.</p>'}
+      </section>
+      <section class="card leaks-preview">
+        <header class="row-between"><h2>Results by opening</h2><span class="fine">win / draw / loss</span></header>
+        ${played.length ? `<div class="table-wrap"><table class="openings"><thead><tr><th>Opening</th><th class="n">Games</th><th class="n">Score</th><th>Results</th><th class="n" title="Games in which the first mistake was yours">Slipped first</th></tr></thead><tbody>${played.map(o => `<tr><td><img src="./pieces/${o.side}k.svg" alt="${o.side === 'w' ? 'White' : 'Black'}">${esc(o.name)}</td><td class="n">${o.games}</td><td class="n">${o.wins + o.draws + o.losses ? Math.round(100 * (o.wins + o.draws / 2) / (o.wins + o.draws + o.losses)) + '%' : '–'}</td><td>${resultBar(o)}</td><td class="n">${o.slips ? `${o.slips} <small>(${Math.round(100 * o.slips / o.games)}%)</small>` : '–'}</td></tr>`).join('')}</tbody></table></div>` : `<p class="muted">${you() ? 'No finished games with your name yet.' : 'Set your username in Settings to see results by opening.'}</p>`}
+      </section>
+    </div>`;
 }
 
 // ---------- Leaks ----------
@@ -367,10 +428,18 @@ function orphanRow(o) {
     <div class="leak-side"><button type="button" class="link" data-reinstate-dismissed="${esc(o.id)}">Reinstate dismissed position</button></div>
   </li>`;
 }
-function viewLeaks() {
+function visibleMistakes() {
   const visible = state.mistakes.filter(m => state.showDismissed || !state.dismissed.includes(m.id));
-  const mine = visible.filter(m => m.by === 'you'), theirs = visible.filter(m => m.by === 'opponent');
+  return [visible.filter(m => m.by === 'you'), visible.filter(m => m.by === 'opponent')];
+}
+/** The searchable, sortable part of the Leaks page; repainted alone while the user types in the search box. */
+function leakResults(mine, theirs) {
   const list = selectMistakes(state.leaksTab === 'you' ? mine : theirs, contexts(), {sort:state.leakSort, search:state.leakSearch});
+  return list.length ? `<ul class="leak-list">${list.slice(0, state.leakLimit).map(leakRow).join('')}</ul><div class="row-between"><p class="fine">Showing ${Math.min(state.leakLimit,list.length)} of ${list.length}</p>${list.length > state.leakLimit ? '<button type="button" class="button" data-action="more-leaks">Show 100 more</button>' : ''}</div>`
+    : `<div class="empty">${icon('leaks', 'big')}<h2>${state.cards.length ? 'Nothing here' : 'No analysis yet'}</h2><p>${state.cards.length ? (state.leaksTab === 'you' ? 'No mistakes above your threshold. Raise the depth or lower the threshold in Settings to dig deeper.' : 'No opponent mistakes found yet.') : 'Analyse your games and every first mistake shows up here, most costly first.'}</p>${state.cards.length ? '' : `<button type="button" class="button primary" data-view="home">Go to Home</button>`}</div>`;
+}
+function viewLeaks() {
+  const [mine, theirs] = visibleMistakes();
   const orphans = state.showDismissed ? orphanDismissals() : [];
   const lost = mine.reduce((n, m) => n + m.count * Math.min(m.loss, 1000), 0) / 100;
   return `
@@ -382,8 +451,7 @@ function viewLeaks() {
       <button type="button" role="tab" data-leaks-tab="you" aria-selected="${state.leaksTab === 'you'}">Your mistakes <em>${mine.length}</em></button>
       <button type="button" role="tab" data-leaks-tab="opponent" aria-selected="${state.leaksTab === 'opponent'}">Opponents’ slips <em>${theirs.length}</em></button>
     </div>
-    ${list.length ? `<ul class="leak-list">${list.slice(0, state.leakLimit).map(leakRow).join('')}</ul><div class="row-between"><p class="fine">Showing ${Math.min(state.leakLimit,list.length)} of ${list.length}</p>${list.length > state.leakLimit ? '<button type="button" class="button" data-action="more-leaks">Show 100 more</button>' : ''}</div>`
-    : `<div class="empty">${icon('leaks', 'big')}<h2>${state.cards.length ? 'Nothing here' : 'No analysis yet'}</h2><p>${state.cards.length ? (state.leaksTab === 'you' ? 'No mistakes above your threshold. Raise the depth or lower the threshold in Settings to dig deeper.' : 'No opponent mistakes found yet.') : 'Analyse your games and every first mistake shows up here, most costly first.'}</p>${state.cards.length ? '' : `<button type="button" class="button primary" data-view="home">Go to Home</button>`}</div>`}
+    <div id="leak-results">${leakResults(mine, theirs)}</div>
     ${orphans.length ? `<section class="card orphan-card"><h2>Dismissed positions no longer in your analysis</h2><p class="fine">Reinstating restores their recall cards to training.</p><ul class="leak-list">${orphans.map(orphanRow).join('')}</ul></section>` : ''}`;
 }
 
@@ -421,7 +489,7 @@ function viewRepertoire() {
     const tags = [e.refutation ? `<span class="tag good">${mine ? 'punishes' : 'refutes'}</span>` : '', m ? `<span class="tag bad">${m.by === 'you' ? 'your mistake' : 'mistake'} −${(Math.min(m.loss, 9999) / 100).toFixed(1)}</span>` : '', e.manual ? '<span class="tag">added</span>' : '', card?.uci === e.uci && mine ? `<span class="tag good">repertoire</span>` : ''].join('');
     return `<li><button type="button" data-to="${esc(e.to)}"><b>${esc(e.san)}</b><span class="freq"><i style="width:${(100 * e.count / total).toFixed(0)}%"></i></span><small>${e.count}×</small>${tags}</button>${e.manual ? `<button type="button" class="ghost-icon" data-remove-move="${esc(e.uci)}" aria-label="Remove ${esc(e.san)}" title="Remove this added move" ${occupied() ? 'disabled' : ''}>${icon('trash')}</button>` : ''}</li>`;
   }).join('')}</ul>` : `<p class="muted">${compact ? (ucis.length ? 'End of this branch.' : state.cards.length ? 'No correct lines for this colour yet.' : 'Analyse your games to build the consolidated tree.') : `${state.cards.length ? 'End of this line.' : 'Nothing analysed yet.'} Play a move on the board to add your own.`}</p>`}
-        ${compact ? `<p class="fine">${plural(stats.cut, 'game')} stopped before an opponent’s mistake. This view is read-only: switch to All lines to add moves, or export it as PGN.</p>` : ''}
+        ${compact ? `<p class="fine">${plural(stats.cut, 'game')} stopped before an opponent’s mistake. This view is read-only: switch to All lines to add moves, or export it as PGN.</p>${outlineMarkup()}` : ''}
         <details class="deeper" ${state.inspection ? 'open' : ''}>
           <summary>${icon('search')}Look deeper</summary>
           <div class="deeper-actions"><button type="button" class="button small" data-action="evaluate" ${occupied() ? 'disabled' : ''}>Stockfish</button><button type="button" class="button small" data-action="theory" ${occupied() ? 'disabled' : ''}>Opening database</button><button type="button" class="button small" data-action="maia" ${occupied() ? 'disabled' : ''}>Maia (human moves)</button><button type="button" class="button small" data-action="copy-fen">Copy FEN</button></div>
@@ -429,6 +497,29 @@ function viewRepertoire() {
         </details>
       </section>
     </div>`;
+}
+/**
+ * The whole consolidated tree as move text: the main line runs on, each alternative opens an indented
+ * variation. Every move is a button that jumps the board there. Very large trees are cut at `limit` moves.
+ */
+function outlineMarkup(limit = 600) {
+  const graph = tree().graph, lines = sideLines(), current = (pathUcis() || []).join(' ');
+  const top = new Map();
+  for (const line of lines) { let at = top; for (const uci of line.moves) { if (!at.has(uci)) at.set(uci, new Map()); at = at.get(uci); } }
+  let shown = 0;
+  const walk = (trie, key, prefix, number, white, first) => {
+    let html = '';
+    while (trie.size && shown < limit) {
+      const [[uci, rest], ...others] = trie, node = graph.nodes[key];
+      const move = (u, lead) => { const edge = node.edges.find(e => e.uci === u), line = [...prefix, u].join(' '); shown++; return `<button type="button" class="${line === current ? 'current' : ''} ${white === (state.side === 'w') ? 'mine' : ''}" data-line="${line}">${white ? number + '.' : lead ? number + '…' : ''}${esc(edge.san)}</button>`; };
+      html += move(uci, first);
+      for (const [other, tail] of others) { const edge = node.edges.find(e => e.uci === other); html += `<div class="var">${move(other, true)}${walk(tail, edge.to, [...prefix, other], white ? number : number + 1, !white, false)}</div>`; }
+      key = node.edges.find(e => e.uci === uci).to; prefix = [...prefix, uci]; first = others.length > 0; if (!white) number++; white = !white; trie = rest;
+    }
+    return html;
+  };
+  const start = rootFen().split(' '), html = walk(top, graph.root, [], Number(start[5]) || 1, start[1] === 'w', true);
+  return html ? `<details class="outline" ${state.outline ? 'open' : ''}><summary>${icon('repertoire')}Whole tree</summary><div class="outline-body">${html}${shown >= limit ? `<p class="fine">Showing the first ${limit} moves. Export the PGN for the rest.</p>` : ''}</div></details>` : '';
 }
 function yourMoveBlock(card) {
   const kind = card.kind || 'move';
@@ -466,7 +557,24 @@ function insightMarkup() {
 }
 
 // ---------- Train ----------
-function currentReview() { return (state.reviewId && activeCards().find(c => c.id === state.reviewId)) || queue()[0] || null; }
+function currentReview() {
+  const active = activeCards();
+  if (state.cram) {
+    // A position dismissed mid-round simply drops out of it.
+    const ids = new Set(active.map(c => c.id)), left = state.cram.filter(id => ids.has(id));
+    state.cram = left.length ? left : null;
+    if (state.cram) return active.find(c => c.id === left[0]);
+  }
+  return (state.reviewId && active.find(c => c.id === state.reviewId)) || queue()[0] || null;
+}
+/** A practice round over positions that are not due: soonest due first, grades leave the schedule alone. */
+function startCram() {
+  const due = new Set(dueCards().map(c => c.id));
+  const ids = activeCards().filter(c => !due.has(c.id) && FOCUS[state.trainFocus][1](c)).sort((a, b) => a.due - b.due).slice(0, 20).map(c => c.id);
+  if (!ids.length) return notify('Nothing to practise in this focus.', true);
+  Object.assign(state, { cram: ids, view: 'train', trainMode: 'review', reviewId: null, answer: null, hint: false, undo: null, session: { done: 0, right: 0 } });
+  render();
+}
 function viewTrain() {
   return `
     <header class="page-head"><div><h1>Train</h1><p class="sub">${state.trainMode === 'review' ? 'Find your repertoire move. Mistakes and punishments come first.' : 'Play your lines against the replies you actually face.'}</p></div>
@@ -474,14 +582,15 @@ function viewTrain() {
     ${state.trainMode === 'review' ? reviewMarkup() : drillMarkup()}`;
 }
 function reviewMarkup() {
-  const c = currentReview(), q = queue(), s = state.session;
-  const focus = `<label class="focus">Focus<select id="train-focus">${Object.entries(FOCUS).map(([k, [label]]) => `<option value="${k}" ${state.trainFocus === k ? 'selected' : ''}>${label}</option>`).join('')}</select></label>`;
-  const undo = state.undo ? `<button type="button" class="link" data-action="undo-grade" title="Undo the last grade (U)">${icon('undo')}Undo</button>` : '';
+  const c = currentReview(), q = state.cram || queue(), s = state.session, cram = Boolean(state.cram);
+  const focus = cram ? '<button type="button" class="link" data-action="end-cram">End practice round</button>' : `<label class="focus">Focus<select id="train-focus">${Object.entries(FOCUS).map(([k, [label]]) => `<option value="${k}" ${state.trainFocus === k ? 'selected' : ''}>${label}</option>`).join('')}</select></label>`;
+  const undo = state.undo && !cram ? `<button type="button" class="link" data-action="undo-grade" title="Undo the last grade (U)">${icon('undo')}Undo</button>` : '';
   if (!c) {
     const elsewhere = state.trainFocus !== 'all' && dueCards().length;
     return `<div class="empty">${icon('check', 'big')}<h2>${elsewhere ? 'Nothing due in this focus' : state.cards.length ? 'All caught up' : 'No positions yet'}</h2>
       <p>${elsewhere ? `${plural(elsewhere, 'position')} are due elsewhere.` : state.cards.length ? `Next review ${esc(nextDue())}.` : 'Analyse your games first: each first mistake becomes a position to train.'}${s.done ? ` This session: ${s.right} of ${s.done} right (${Math.round(100 * s.right / s.done)}%).` : ''}</p>
-      <div class="row">${elsewhere ? '<button type="button" class="button primary" data-focus="all">Review everything</button>' : state.cards.length ? '<button type="button" class="button" data-train="drill">Play your lines instead</button>' : '<button type="button" class="button primary" data-view="home">Go to Home</button>'}${undo}</div></div>`;
+      <div class="row">${elsewhere ? '<button type="button" class="button primary" data-focus="all">Review everything</button>' : state.cards.length ? '<button type="button" class="button primary" data-action="cram">Practise ahead</button><button type="button" class="button" data-train="drill">Play your lines</button>' : '<button type="button" class="button primary" data-view="home">Go to Home</button>'}${undo}</div>
+      ${state.cards.length && !elsewhere ? '<p class="fine">Practising ahead goes through the positions due soonest without changing their schedule.</p>' : ''}</div>`;
   }
   const turn = c.fen.split(' ')[1], kind = c.kind || 'move', a = state.answer;
   const ctx = context(c.id), line = ctx ? moveText(ctx.sans, ctx.start) : '';
@@ -492,13 +601,13 @@ function reviewMarkup() {
         <div class="progress-line"><div class="row-between"><span>${s.done} done · ${q.length} left</span>${undo}</div><i class="meter"><i style="width:${(100 * s.done / Math.max(1, s.done + q.length)).toFixed(0)}%"></i></i></div></section>
       <section class="panel">
         <div class="prompt kind-${kind}">
-          <span class="label">${kind === 'fix' ? 'Fix a leak' : kind === 'punish' ? 'Punish it' : 'Your line'}</span>
+          <span class="label">${cram ? 'Practice · ' : ''}${kind === 'fix' ? 'Fix a leak' : kind === 'punish' ? 'Punish it' : 'Your line'}</span>
           <h2>${a ? (a.revealed ? 'Answer' : a.correct ? 'Correct' : 'Not quite') : `${turn === 'w' ? 'White' : 'Black'} to move`}</h2>
           <p class="line" title="${esc(line)}">${line ? esc(line) : 'Starting position'}</p>
           ${!a ? `<p>${kind === 'fix' ? `You used to play <span class="tag bad">${esc(c.playedSan || '?')}</span> here.` : kind === 'punish' ? 'Your opponent just made a mistake.' : c.seen ? `You reached this in ${c.seen} game${c.seen === 1 ? '' : 's'}.` : ''} Play your move on the board.</p><div class="row"><button type="button" class="link" data-action="reveal">Show answer</button><button type="button" class="link" data-action="hint" ${state.hint ? 'disabled' : ''}>${icon('bulb')}Hint</button></div>`
     : `<div class="answer-line">${a.correct ? icon('check', 'ok') : a.revealed ? icon('eye', 'ok') : icon('x', 'no')}<span>${a.correct || a.revealed ? '' : `You played <b>${esc(a.san)}</b>. `}The move is <b class="san">${esc(c.san)}</b>.</span></div>
           <p class="fine">${c.source === 'theory' ? 'Book move you play.' : c.source === 'your games' ? 'Your own move from your games.' : `Stockfish’s move${c.loss ? `; ${esc(c.playedSan)} lost ${(c.loss / 100).toFixed(1)} pawns` : ''}.`} <button type="button" class="link" data-open-key="${esc(c.id)}">Open in Repertoire</button></p>
-          <div class="grades" role="group" aria-label="How well did you know it?">${['again', 'hard', 'good', 'easy'].map((g, i) => `<button type="button" data-grade="${g}" class="grade-${g}"><b>${g[0].toUpperCase() + g.slice(1)}</b><small>${esc(preview[g])}</small><kbd>${i + 1}</kbd></button>`).join('')}</div>`}
+          ${cram ? `<div class="grades two" role="group" aria-label="What next?"><button type="button" data-grade="again" class="grade-again"><b>Repeat</b><small>later this round</small><kbd>1</kbd></button><button type="button" data-grade="good" class="grade-good"><b>Next</b><small>schedule unchanged</small><kbd>2</kbd></button></div>` : `<div class="grades" role="group" aria-label="How well did you know it?">${['again', 'hard', 'good', 'easy'].map((g, i) => `<button type="button" data-grade="${g}" class="grade-${g}"><b>${g[0].toUpperCase() + g.slice(1)}</b><small>${esc(preview[g])}</small><kbd>${i + 1}</kbd></button>`).join('')}</div>`}`}
         </div>
         ${focus}
       </section>
@@ -507,7 +616,7 @@ function reviewMarkup() {
 function drillMarkup() {
   const d = state.drill, has = (state.graph.lines || []).some(l => l.moves.length);
   if (!has) return `<div class="empty">${icon('play', 'big')}<h2>No lines yet</h2><p>Import and analyse games to play through your repertoire.</p></div>`;
-  const messages = { exhausted: ['End of your line', 'You know this branch to the end.'], refutation: ['Punished', 'You found the refutation.'], refuted: ['Refuted', 'That move was a mistake in your games, and here is how it gets punished.'], 'off-book': ['Out of your repertoire', 'That is not a move from your games.'], 'missed-refutation': ['Missed punishment', 'Your opponent erred and the punishing move was available.'] };
+  const messages = { exhausted: ['End of your line', 'You know this branch to the end.'], refutation: ['Punished', 'You found the refutation.'], refuted: ['Refuted', 'That move was a mistake in your games, and here is how it gets punished.'], 'off-book': ['Out of your repertoire', state.drillTree === 'consolidated' ? 'That is not your repertoire move here.' : 'That is not a move from your games.'], 'missed-refutation': ['Missed punishment', 'Your opponent erred and the punishing move was available.'] };
   const msg = d?.outcome ? messages[d.outcome] : null;
   const expected = d?.expected?.map(uci => sanOf(d.previousFen, uci)).join(', ');
   return `
@@ -515,9 +624,10 @@ function drillMarkup() {
       <section class="board-col"><div id="board" class="board"></div></section>
       <section class="panel">
         <div class="segmented" role="radiogroup" aria-label="Play as">${['w', 'b'].map(s => `<button type="button" role="radio" aria-checked="${state.drillSide === s}" data-drill-side="${s}"><img src="./pieces/${s}k.svg" alt="">${s === 'w' ? 'White' : 'Black'}</button>`).join('')}</div>
+        ${state.cards.length ? `<div class="tree-switch"><div class="segmented" role="radiogroup" aria-label="Lines to play">${[['all', 'With mistakes'], ['consolidated', 'Correct lines only']].map(([k, l]) => `<button type="button" role="radio" aria-checked="${state.drillTree === k}" data-drill-tree="${k}">${l}</button>`).join('')}</div></div>` : ''}
         <div class="prompt" id="drill-status" role="status">
           <h2>${d ? (msg ? esc(msg[0]) : 'Your move') : 'Ready'}</h2>
-          <p>${d ? (msg ? esc(msg[1]) : 'Opponents reply as often as they did in your games.') : 'Play your repertoire against the replies you meet most.'}${expected ? ` Expected: <b>${esc(expected)}</b>.` : ''}</p>
+          <p>${d ? (msg ? esc(msg[1]) : 'Opponents reply as often as they did in your games.') : state.drillTree === 'consolidated' ? 'Play the consolidated tree: only your repertoire move counts, and opponents answer with the sound replies you met.' : 'Play your repertoire against the replies you meet most. Lines end at the first mistake and its punishment.'}${expected ? ` Expected: <b>${esc(expected)}</b>.` : ''}</p>
           ${d?.moves.length ? `<p class="line">${esc(moveText(d.moves.map(m => m.san), rootFen()))}</p>` : ''}
           <button type="button" class="button primary" data-action="start-drill" ${occupied() ? 'disabled' : ''}>${icon('play')}${d ? 'Play again' : 'Start'}</button>
         </div>
@@ -591,9 +701,10 @@ function dialogs() {
         <h3>Build your repertoire</h3><p>Import PGNs or fetch games by username on Home. Set your username and training colour here, then analyse your games. Sound moves you played become recall cards. The first mistake in each line is kept with its immediate refutation; later moves are pruned. Transpositions share a position.</p>
         <h3>Browse and analyse</h3><p>Repertoire lets you follow and extend lines. Under Look deeper, Stockfish shows three candidate moves with scores, reached depth and continuations up to eight full moves. Increase Stockfish depth here for deeper searches; this takes longer. Scores are from the side-to-move perspective, in pawns; # means mate. Lines are predictions, not guaranteed replies.</p>
         <p>Opening database bars show White wins / draws / Black wins, always in that order, plus game counts and move popularity, like Lichess. These are historical outcomes, not engine win probabilities. The selected Masters, Lichess or custom PGN book supplies the reference. Maia predicts likely human moves, not optimal play.</p>
-        <h3>Consolidated tree</h3><p>Analysed lines end at the first mistake and its refutation: that is what you train on. The consolidated tree is the clean version of the same repertoire: one move of yours in every position (your sound move, the engine’s fix where you erred, or a move you added by hand), every sound reply you met, and no mistakes. Browse it in Repertoire, or export it as PGN for a study, a coach or another trainer.</p>
-        <h3>Train and review</h3><p>Train asks you to play the remembered move. Reveal or try your answer, then grade recall for spaced repetition. Focus narrows a session to fixes, punishments or one colour. Line drills play through the repertoire and stop at exhaustion or a mistake/refutation. Leaks groups mistakes and missed punishments from your games.</p>
-        <h3>Keyboard</h3><p><kbd>←</kbd> <kbd>→</kbd> step through a line, <kbd>Home</kbd> <kbd>End</kbd> jump to its start or end, <kbd>F</kbd> flips the board. In Train: <kbd>Space</kbd> shows the answer, <kbd>H</kbd> gives a hint, <kbd>1</kbd>–<kbd>4</kbd> grade, <kbd>U</kbd> undoes the last grade.</p>
+        <h3>Consolidated tree</h3><p>Analysed lines end at the first mistake and its refutation: that is what you train on. The consolidated tree is the clean version of the same repertoire: one move of yours in every position (your sound move, the engine’s fix where you erred, or a move you added by hand), every sound reply you met, and no mistakes. Browse it in Repertoire, where Whole tree lists every branch, drill it under Play lines, or export it (all of it, or only the lines through the position you are looking at) as PGN for a study, a coach or another trainer.</p>
+        <h3>Insights</h3><p>All insights on Home shows your review calendar, what is coming due, the move numbers at which your games turn, the positions you forget most often and your results in every opening.</p>
+        <h3>Train and review</h3><p>Train asks you to play the remembered move. Reveal or try your answer, then grade recall for spaced repetition. Focus narrows a session to fixes, punishments or one colour. When nothing is due, Practise ahead goes over the positions due soonest without changing their schedule. Line drills play through the repertoire and stop at exhaustion or a mistake/refutation. Leaks groups mistakes and missed punishments from your games.</p>
+        <h3>Keyboard</h3><p><kbd>←</kbd> <kbd>→</kbd> step through a line, <kbd>Home</kbd> <kbd>End</kbd> jump to its start or end, <kbd>F</kbd> flips the board. <kbd>?</kbd> opens this help. In Train: <kbd>Space</kbd> shows the answer, <kbd>H</kbd> gives a hint, <kbd>1</kbd>–<kbd>4</kbd> grade, <kbd>U</kbd> undoes the last grade.</p>
         <h3>Cloud processing</h3><p>On-device processing is the default. Optional Cloudflare processing sends your public Lichess username and settings to the hosted backend; keep the tab open, or resume the job later in the same tab. It uses bounded, node-limited Stockfish analysis and currently skips no opening theory. Direct Chess.com fetching uses on-device or the native CLI. Free quotas still apply. Restore the downloaded JSON here, then delete the cloud job when finished.</p>
         <h3>Backups and privacy</h3><p>Your local repertoire and progress live in this browser/device, not an account. Export JSON regularly and restore it to transfer between web and Android. Export offers the repertoire as PGN (consolidated or with mistakes), and the cards as an Anki deck or CSV. Importing or syncing more games grows your repertoire; cached analysis can be reused. Clearing site data deletes local work. Cancel preserves the previous repertoire; browser capacity stops keep completed imports.</p>
       </details>
@@ -643,6 +754,7 @@ function dialogs() {
           <label>Layout<select name="layout">${[['tree', 'One game with variations'], ['lines', 'One game per line']].map(([k, l]) => `<option value="${k}" ${x.layout === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
           <label data-consolidated>Replies met at least<input name="minReplies" type="number" min="1" max="1000" step="1" value="${esc(x.minReplies)}"><small>Raise it to leave out replies you rarely face.</small></label>
           <label class="check" data-consolidated><input type="checkbox" name="annotate" ${x.annotate ? 'checked' : ''}>Comment each fix with the move it replaces</label>
+          <label class="check wide" id="export-branch" hidden><input type="checkbox" name="branch"><span>Only lines through <b></b></span></label>
         </div>
         <p class="fine" id="export-stats" role="status"></p>
         <pre id="export-preview" class="pgn-preview" tabindex="0" aria-label="PGN preview"></pre>
@@ -735,6 +847,14 @@ async function answerReview(uci) {
 }
 async function grade(g) {
   const c = currentReview(); if (!c || !state.answer) return;
+  if (state.cram) {
+    const [, ...rest] = state.cram;
+    state.session.done++; state.session.right += state.answer.correct ? 1 : 0;
+    state.cram = g === 'again' ? [...rest, c.id] : rest;
+    state.answer = null; state.hint = false; state.reviewId = null;
+    if (!state.cram.length) { const { done, right } = state.session; state.cram = null; state.session = { done: 0, right: 0 }; render(); return notify(`Practice round done: ${right} of ${done} right. Your schedule is unchanged.`); }
+    return render();
+  }
   const fresh = !c.repetitions && !c.lapses && !c.reviewed;
   state.cards = state.cards.map(x => x.id === c.id ? { ...reviewCard(x, g), reviewed: true } : x);
   state.reviewLog.push({ t: Date.now(), id: c.id, grade: g, correct: state.answer.correct, fresh });
@@ -752,8 +872,9 @@ function drillMove(uci) {
   } catch (e) { notify(e.message, true); }
 }
 function startDrillSession() {
-  state.drill = startDrill(state.graph, state.drillSide, state.graph.root);
-  if (you()) state.drill.lines = linesForSide(state.drill.lines, state.drillSide, you());
+  const compact = state.drillTree === 'consolidated' && state.cards.length > 0;
+  state.drill = startDrill(compact ? tree(state.drillSide).graph : state.graph, state.drillSide, state.graph.root);
+  if (!compact && you()) state.drill.lines = linesForSide(state.drill.lines, state.drillSide, you());
   if (!state.drill.lines.length) state.drill.outcome = 'exhausted';
   render();
   const d = state.drill;
@@ -996,10 +1117,10 @@ function updateExport() {
   let text;
   try {
     // Without analysis nothing is known to be correct: there is no consolidated tree to export yet.
-    exported = o.content === 'consolidated' && !state.cards.length ? { pgn: '', stats: {} } : repertoirePgn(state.graph, state.cards, { content: o.content, sides: SIDES[o.side], layout: o.layout, username: you(), minReplies: o.minReplies, annotate: o.annotate });
+    exported = o.content === 'consolidated' && !state.cards.length ? { pgn: '', stats: {} } : repertoirePgn(state.graph, state.cards, { content: o.content, sides: SIDES[o.side], layout: o.layout, username: you(), minReplies: o.minReplies, annotate: o.annotate, prefix: d.has('branch') ? branch : [] });
     text = !exported.pgn ? (state.cards.length || o.content === 'full' ? 'Nothing to export with these choices.' : 'Analyse your games first: the consolidated tree is built from your repertoire.')
       : o.content === 'full' ? `${plural(exported.pgn.match(/^\[Event /gm).length, 'game')} · every line up to its first mistake and its refutation.`
-      : Object.entries(exported.stats).map(([side, t]) => `<b>${side === 'w' ? 'White' : 'Black'}</b> ${plural(t.lines, 'line')} · ${plural(t.moves, 'move')} · ${plural(t.positions, 'position')} of yours · ${plural(t.fixes, 'fix', 'fixes')} swapped in · ${plural(t.cut, 'game')} stopped before an opponent’s mistake${t.rare ? ` · ${plural(t.rare, 'rare reply', 'rare replies')} left out` : ''}`).join('<br>');
+      : Object.entries(exported.stats).map(([side, t]) => `<b>${side === 'w' ? 'White' : 'Black'}</b> ${d.has('branch') ? `${plural(t.exported, 'line')} in this branch · whole tree: ` : ''}${plural(t.lines, 'line')} · ${plural(t.moves, 'move')} · ${plural(t.positions, 'position')} of yours · ${plural(t.fixes, 'fix', 'fixes')} swapped in · ${plural(t.cut, 'game')} stopped before an opponent’s mistake${t.rare ? ` · ${plural(t.rare, 'rare reply', 'rare replies')} left out` : ''}`).join('<br>');
   } catch (e) { exported = null; text = esc(e.message); }
   $('#export-stats').innerHTML = text;
   $('#export-preview').textContent = exported?.pgn ? exported.pgn.slice(0, 1600) + (exported.pgn.length > 1600 ? '\n…' : '') : '';
@@ -1010,6 +1131,10 @@ function openExport(side) {
   document.querySelectorAll('dialog[open]').forEach(d => d.close());
   if (stale) render();
   if (side) { state.exportOptions = { ...state.exportOptions, side }; $('#export-form [name="side"]').value = side; }
+  // Opened from a position in the explorer, the export can be narrowed to the lines running through it.
+  branch = side && state.view === 'repertoire' ? pathUcis() || [] : [];
+  const only = $('#export-branch'), sans = []; { const c = new Chess(rootFen()); for (const u of branch) sans.push(c.move({ from: u.slice(0, 2), to: u.slice(2, 4), promotion: u[4] }).san); }
+  only.hidden = !branch.length; only.querySelector('input').checked = false; only.querySelector('b').textContent = moveText(sans, rootFen());
   $('#export-dialog').showModal(); updateExport();
 }
 async function copyText(text) {
@@ -1030,11 +1155,19 @@ function openGame(game) {
   render();
 }
 
+async function addFiles(files, isBook = false) {
+  if (!files.length || occupied()) return;
+  let added = false;
+  await task(isBook ? 'Loading reference book' : 'Adding PGNs', async signal => {
+    for (const f of files) { signal.throwIfAborted(); if (f.size > 10*1024*1024) { notify(`${f.name}: PGN limit is 10 MB per file. Split it first.`,true); continue; } const text=await f.text(); signal.throwIfAborted(); added=await importText(text,isBook,true) || added; }
+  });
+  if (added && !isBook && state.autoAnalysePgn) await grow();
+}
 function bind() {
   if ($('#auto-analyse-remote')) $('#auto-analyse-remote').onchange = e => { state.autoAnalyseRemote=e.target.checked; };
   if ($('#auto-analyse-pgn')) $('#auto-analyse-pgn').onchange = e => { state.autoAnalysePgn=e.target.checked; };
   if ($('#leak-sort')) $('#leak-sort').onchange = e => { state.leakSort = e.target.value; state.leakLimit = 100; render(); };
-  if ($('#leak-search')) $('#leak-search').oninput = e => { const pos=e.target.selectionStart; state.leakSearch=e.target.value; state.leakLimit=100; render(); const input=$('#leak-search'); input.focus(); input.setSelectionRange(pos,pos); };
+  if ($('#leak-search')) $('#leak-search').oninput = e => { state.leakSearch = e.target.value; state.leakLimit = 100; $('#leak-results').innerHTML = leakResults(...visibleMistakes()); bind(); };
   if ($('#game-search')) $('#game-search').oninput = e => { state.gameSearch = e.target.value; state.gameLimit = 60; $('#game-results').innerHTML = gamesMarkup(); };
   // The game list repaints on its own while searching, so its buttons are handled where they bubble to.
   if ($('#game-results')) $('#game-results').onclick = e => {
@@ -1042,6 +1175,14 @@ function bind() {
     if (open) openGame(Number(open.dataset.openGame));
     else if (e.target.closest('[data-action="more-games"]')) { state.gameLimit += 200; $('#game-results').innerHTML = gamesMarkup(); }
   };
+  document.querySelectorAll('[data-line]').forEach(b => { b.onclick = () => {
+    const graph = explored(), path = []; let key = graph.root;
+    for (const uci of b.dataset.line.split(' ')) { const edge = graph.nodes[key]?.edges.find(e => e.uci === uci); if (!edge) break; path.push(key = edge.to); }
+    state.path = path; state.inspection = null; render();
+  }; });
+  const outline = $('.outline');
+  if (outline) { outline.ontoggle = () => { state.outline = outline.open; }; outline.querySelector('.current')?.scrollIntoView?.({ block: 'nearest' }); }
+  document.querySelectorAll('[data-drill-tree]').forEach(b => { b.onclick = () => { state.drillTree = b.dataset.drillTree; state.drill = null; render(); }; });
   if ($('#train-focus')) $('#train-focus').onchange = e => { Object.assign(state, { trainFocus: e.target.value, reviewId: null, answer: null, hint: false }); render(); };
   if ($('#export-form')) { $('#export-form').onchange = updateExport; $('#export-form').onsubmit = e => e.preventDefault(); }
   document.querySelectorAll('[data-focus]').forEach(b => { b.onclick = () => { state.trainFocus = b.dataset.focus; render(); }; });
@@ -1070,18 +1211,11 @@ function bind() {
   document.querySelectorAll('[data-drill-side]').forEach(b => { b.onclick = () => { state.drillSide = b.dataset.drillSide; state.drill = null; render(); }; });
   document.querySelectorAll('[data-grade]').forEach(b => { b.onclick = () => grade(b.dataset.grade); });
   document.querySelectorAll('[data-open-key]').forEach(b => { b.onclick = () => openKey(b.dataset.openKey); });
-  document.querySelectorAll('[data-practice]').forEach(b => { b.onclick = () => { const card = activeCards().find(c => c.id === b.dataset.practice); if (!card) return notify('That position is not in your training set (the other colour may be excluded in Settings).', true); Object.assign(state, { view: 'train', trainMode: 'review', reviewId: card.id, answer: null, hint: false }); render(); }; });
+  document.querySelectorAll('[data-practice]').forEach(b => { b.onclick = () => { const card = activeCards().find(c => c.id === b.dataset.practice); if (!card) return notify('That position is not in your training set (the other colour may be excluded in Settings).', true); Object.assign(state, { view: 'train', trainMode: 'review', cram: null, reviewId: card.id, answer: null, hint: false }); render(); }; });
   const connect = $('#connect-form');
   if (connect) connect.onsubmit = e => { e.preventDefault(); const d = new FormData(connect); importRemote({ platform: d.get('platform'), username: String(d.get('username')).trim() }); };
   if ($('#pgn')) $('#pgn').oninput = e => { state.draft = e.target.value; };
-  for (const [id, isBook] of [['pgn-file', false], ['book-file', true]]) if ($('#' + id)) $('#' + id).onchange = async e => {
-    const files = [...e.target.files]; if (!files.length || occupied()) return;
-    let added=false;
-    await task(isBook ? 'Loading reference book' : 'Adding PGNs', async signal => {
-      for (const f of files) { signal.throwIfAborted(); if (f.size > 10*1024*1024) { notify(`${f.name}: PGN limit is 10 MB per file. Split it first.`,true); continue; } const text=await f.text(); signal.throwIfAborted(); added=await importText(text,isBook,true) || added; }
-    });
-    if (added && !isBook && state.autoAnalysePgn) await grow();
-  };
+  for (const [id, isBook] of [['pgn-file', false], ['book-file', true]]) if ($('#' + id)) $('#' + id).onchange = e => addFiles([...e.target.files], isBook);
   if ($('#restore-file')) $('#restore-file').onchange = e => { if (e.target.files[0]) restore(e.target.files[0]); };
   const sf = $('#settings-form');
   if (sf) sf.onsubmit = async e => {
@@ -1121,6 +1255,8 @@ async function runAction(action) {
     'export-dialog': () => openExport(), 'export-side': () => openExport(state.side),
     'export-copy': async () => { await copyText(exported.pgn); $('#export-stats').textContent = 'PGN copied to the clipboard.'; },
     hint: () => { state.hint = true; render(); },
+    cram: startCram, 'end-cram': () => { Object.assign(state, { cram: null, answer: null, hint: false, reviewId: null, session: { done: 0, right: 0 } }); render(); },
+    help: () => { const help = $('#settings-dialog .help'); $('#settings-dialog').showModal(); help.open = true; help.scrollIntoView(); },
     'undo-grade': async () => {
       const u = state.undo; if (!u) return;
       state.cards = state.cards.map(c => c.id === u.card.id ? u.card : c); state.reviewLog.pop();
@@ -1130,7 +1266,7 @@ async function runAction(action) {
     },
     sample: () => importText(SAMPLE), import: async () => { if (await importText($('#pgn').value) && state.autoAnalysePgn) await grow(); }, grow, cancel: () => { state.controller?.abort(); state.backgroundController?.abort(); state.engine?.close(); state.engine = null; updateProgress('Cancelling…'); },
     sync: () => state.profile && importRemote(state.profile, true),
-    'start-review': () => { Object.assign(state, { view: 'train', trainMode: 'review', trainFocus: 'all', answer: null, reviewId: null, hint: false }); render(); },
+    'start-review': () => { Object.assign(state, { view: 'train', trainMode: 'review', trainFocus: 'all', cram: null, answer: null, reviewId: null, hint: false }); render(); },
     reveal: () => { const c = currentReview(); if (c) { state.reviewId = c.id; state.hint = false; state.answer = { uci: null, san: '', correct: false, revealed: true }; render(); } },
     'start-drill': startDrillSession,
     flip: () => { state.flipped = !state.flipped; render(); },
@@ -1144,7 +1280,7 @@ async function runAction(action) {
     'copy-fen': async () => { await copyText(currentFen()); notify('FEN copied.'); },
     'resume-cloud': () => task('Cloud processing', signal => continueCloudJob(signal)),
     'delete-cloud': async () => { if (state.cloudJob) { const j = state.cloudJob; await cloudRequest(j.base, `/jobs/${j.id}`, { method: 'DELETE', token: j.token }); state.cloudJob = null; sessionStorage.removeItem('repertoire-cloud-job'); render(); } },
-    'export-pgn': () => { const o = state.exportOptions; download(`repertoire-${{ both: 'both', w: 'white', b: 'black' }[o.side]}-${o.content}.pgn`, exported.pgn, 'application/x-chess-pgn'); },
+    'export-pgn': () => { const o = state.exportOptions; download(`repertoire-${{ both: 'both', w: 'white', b: 'black' }[o.side]}-${o.content}${$('#export-form [name="branch"]').checked ? '-branch' : ''}.pgn`, exported.pgn, 'application/x-chess-pgn'); },
     'export-csv': () => download('repertoire-cards.csv', exportCsv(activeCards()), 'text/csv'),
     'export-anki': async () => { download('repertoire-forge.apkg', await exportAnki(activeCards()), 'application/octet-stream'); notify('Anki deck downloaded.'); },
     backup, 'backup-now': backup,
@@ -1159,15 +1295,31 @@ async function runAction(action) {
 document.addEventListener('keydown', e => {
   if (e.ctrlKey || e.metaKey || e.altKey || ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName) || document.querySelector('dialog[open]') || e.target.closest?.('[data-square]') && e.key.startsWith('Arrow')) return;
   const key = e.key.length === 1 ? e.key.toLowerCase() : e.key, onControl = Boolean(e.target.closest?.('button, a, summary'));
+  if (key === '?') { e.preventDefault(); return runAction('help'); }
   const action = state.view === 'repertoire' ? { ArrowLeft: 'back', ArrowRight: 'next', Home: 'first', End: 'last', f: 'flip' }[key]
     : state.view === 'train' && state.trainMode === 'review' ? (state.answer ? null : { ' ': onControl ? null : 'reveal', h: 'hint' }[key]) || { u: 'undo-grade' }[key] : null;
   if (action) { e.preventDefault(); runAction(action); }
-  else if (state.view === 'train' && state.trainMode === 'review' && state.answer && /^[1-4]$/.test(key)) grade(['again', 'hard', 'good', 'easy'][Number(key) - 1]);
+  else if (state.view === 'train' && state.trainMode === 'review' && state.answer && /^[1-4]$/.test(key)) grade((state.cram ? ['again', 'good', 'good', 'good'] : ['again', 'hard', 'good', 'easy'])[Number(key) - 1]);
 });
 // Deferred repaints (see refresh) happen as soon as the user lets go: a dialog closes, or a click lands elsewhere.
 document.addEventListener('close', e => { if (e.target.id === 'settings-dialog') $('#settings-form')?.reset(); if (stale && !interacting()) render(); }, true);
 document.addEventListener('click', () => { if (stale && !interacting()) render(); });
-addEventListener('popstate', () => { const view = location.hash.slice(2); if (view !== state.view && VIEWS.some(([id]) => id === view)) { state.view = view; state.answer = null; render(); } });
+// Files dropped anywhere on the page: PGNs are added, a backup is restored.
+let dragging = 0;
+const carriesFiles = e => [...(e.dataTransfer?.types || [])].includes('Files');
+const veil = show => { const el = $('.drop-veil'); if (el) el.hidden = !show; };
+addEventListener('dragenter', e => { if (carriesFiles(e)) { e.preventDefault(); dragging++; veil(true); } });
+addEventListener('dragover', e => { if (carriesFiles(e)) e.preventDefault(); });
+addEventListener('dragleave', e => { if (carriesFiles(e) && --dragging <= 0) { dragging = 0; veil(false); } });
+addEventListener('drop', e => {
+  if (!carriesFiles(e)) return;
+  e.preventDefault(); dragging = 0; veil(false);
+  const files = [...e.dataTransfer.files], saved = files.find(f => /\.json$/i.test(f.name));
+  if (occupied()) return notify('Wait for the current task to finish, then drop the files again.', true);
+  document.querySelectorAll('dialog[open]').forEach(d => d.close());
+  if (saved) restore(saved); else addFiles(files.filter(f => /\.(pgn|txt)$/i.test(f.name) || f.type.startsWith('text/')));
+});
+addEventListener('popstate', () => { const view = location.hash.slice(2); if (view !== state.view && isPage(view)) { state.view = view; state.answer = null; render(); } });
 
 async function init() {
   try { const j = JSON.parse(sessionStorage.getItem('repertoire-cloud-job')); if (j && typeof j.id === 'string' && typeof j.token === 'string') state.cloudJob = j; } catch { /* none */ }
@@ -1177,7 +1329,7 @@ async function init() {
     if (data) { Object.assign(state, workspace(data)); contextCache.clear(); }
   } catch (e) { state.storageError = `Local storage unavailable: ${e.message}. Download backups before closing.`; }
   const view = location.hash.slice(2);
-  if (VIEWS.some(([id]) => id === view)) state.view = view;
+  if (isPage(view)) state.view = view;
   render();
   window.__forgeReady = true;
   if ('serviceWorker' in navigator && import.meta.env.PROD) {
