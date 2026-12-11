@@ -104,16 +104,19 @@ const SIDE = { w: 'White', b: 'Black' };
 /**
  * PGN of the repertoire for the chosen colours.
  * content 'consolidated' (correct moves only) or 'full' (analysed lines with first mistakes and refutations).
+ * `prefix` (UCI moves from the start) keeps only the lines that run through that position.
  * @returns {{pgn, stats}} stats per colour (consolidated only)
  */
-export function repertoirePgn(graph, cards, { content = 'consolidated', sides = ['w', 'b'], layout = 'tree', username = '', minReplies = 1, annotate = false, date = new Date() } = {}) {
+export function repertoirePgn(graph, cards, { content = 'consolidated', sides = ['w', 'b'], layout = 'tree', username = '', minReplies = 1, annotate = false, prefix = [], date = new Date() } = {}) {
   const stamp = date.toISOString().slice(0, 10).replaceAll('-', '.'), stats = {}, played = new Map(cards.filter(c => c.kind === 'fix' && c.playedSan).map(c => [c.id + ':' + c.uci, c.playedSan]));
   const pgn = (content === 'full' && !username ? sides.slice(0, 1) : sides).map(side => {
     const headers = () => ({ Event: `${username ? `${username} · ${SIDE[side]} repertoire` : content === 'full' ? 'Repertoire' : `${SIDE[side]} repertoire`}${content === 'full' ? ' (with mistakes)' : ''}`, Site: 'Repertoire Forge', Date: stamp, White: side === 'w' ? username || 'Repertoire' : 'Opponents', Black: side === 'b' ? username || 'Repertoire' : 'Opponents' });
-    if (content === 'full') return linesToPgn(linesForSide(graph.lines || [], side, username), { graph, layout, headers });
+    const through = lines => prefix.length ? lines.filter(line => prefix.every((uci, i) => line.moves[i] === uci)) : lines;
+    if (content === 'full') return linesToPgn(through(linesForSide(graph.lines || [], side, username)), { graph, layout, headers });
     const tree = consolidate(graph, cards, { side, username, minReplies });
-    stats[side] = tree.stats;
-    return linesToPgn(tree.graph.lines, { graph: tree.graph, layout, headers, comment: annotate ? (key, uci) => played.has(key + ':' + uci) && `Fix: replaces ${played.get(key + ':' + uci)}` : undefined });
+    const lines = through(tree.graph.lines);
+    stats[side] = { ...tree.stats, exported: lines.length };
+    return linesToPgn(lines, { graph: tree.graph, layout, headers, comment: annotate ? (key, uci) => played.has(key + ':' + uci) && `Fix: replaces ${played.get(key + ':' + uci)}` : undefined });
   }).filter(Boolean).join('\n\n');
   return { pgn, stats };
 }

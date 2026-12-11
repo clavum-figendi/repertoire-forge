@@ -70,6 +70,9 @@ test('consolidated PGN is legal, wrapped, annotated on request and available one
   assert.equal(perLine.match(/\[Event /g).length, 2);
   assert.match(perLine, /\[Round "2"\]/);
   assert.equal(importPgn(perLine).games, 2);
+  const branch = repertoirePgn(graph, cards, { username: 'Me', prefix: ['e2e4', 'e7e5', 'g1f3', 'g8f6'], date });
+  assert.match(branch.pgn, /1\. e4 e5 2\. Nf3 Nf6 3\. Nxe5 \*/); assert.ok(!branch.pgn.includes('Bb5')); assert.ok(!branch.pgn.includes('c5'));
+  assert.equal(branch.stats.w.exported, 1); assert.equal(branch.stats.b.exported, 0);
   const full = repertoirePgn(graph, cards, { username: 'Me', content: 'full', sides: ['w'], date }).pgn;
   assert.match(full, /a6\s4\. Bxc6/); assert.match(full, /with mistakes/);
 });

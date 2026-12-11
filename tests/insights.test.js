@@ -61,3 +61,15 @@ test('opening results are grouped by family and colour, with first slips counted
   assert.deepEqual(stats.map(o => [o.side, o.name, o.games, o.wins, o.draws, o.losses, o.slips]), [['w', 'Sicilian Defense', 2, 1, 0, 1, 1], ['w', 'Other', 1, 0, 1, 0, 0], ['b', 'Sicilian Defense', 1, 1, 0, 0, 0]]);
   assert.deepEqual(openingStats(g.lines, [], ''), []);
 });
+
+test('due forecast, slips by move and hardest cards', async () => {
+  const { dueForecast, slipsByMove, hardestCards } = await import('../src/insights.js');
+  const day = 86400000, now = new Date(2026, 2, 10, 12).getTime();
+  const cards = [{ due: now - 5 * day, repetitions: 1 }, { due: now + day, repetitions: 2 }, { due: now + day + 1000, lapses: 1 }, { due: now + 40 * day, repetitions: 4 }, { due: 0 }];
+  assert.deepEqual(dueForecast(cards, now, 3).map(d => d.count), [1, 2, 0]);
+  const at = move => `8/8/8/8/8/8/8/8 w - - 0 ${move}`;
+  assert.deepEqual(slipsByMove([{ fen: at(2), by: 'you', count: 3 }, { fen: at(4), by: 'opponent', count: 1 }, { fen: at(30), by: 'you', count: 2 }, { fen: at(4), by: 'you' }], 5),
+    [{ move: 1, you: 0, opponent: 0 }, { move: 2, you: 3, opponent: 0 }, { move: 3, you: 0, opponent: 0 }, { move: 4, you: 1, opponent: 1 }, { move: 5, you: 2, opponent: 0 }]);
+  assert.deepEqual(slipsByMove([]), []);
+  assert.deepEqual(hardestCards([{ id: 'a', lapses: 1, ease: 2 }, { id: 'b', lapses: 3, ease: 2 }, { id: 'c', lapses: 0 }, { id: 'd', lapses: 1, ease: 1.5 }], 2).map(c => c.id), ['b', 'd']);
+});

@@ -138,3 +138,28 @@ export function openingStats(lines = [], analysed = [], username = '', unnamed =
   }
   return [...out.values()].sort((a, b) => b.games - a.games || (a.name < b.name ? -1 : 1));
 }
+
+/**
+ * Reviewed cards coming due on each of the next `span` calendar days. The first entry also holds
+ * everything overdue. Cards never reviewed have no date yet and are left out.
+ */
+export function dueForecast(cards = [], now = Date.now(), span = 14) {
+  const days = Array.from({ length: span }, (_, i) => ({ key: dayKey(daysBefore(now, -i)), count: 0 })), byKey = new Map(days.map(d => [d.key, d]));
+  for (const c of cards) if (c.repetitions || c.lapses || c.reviewed) { const day = byKey.get(dayKey(Math.max(c.due, now))); if (day) day.count++; }
+  return days;
+}
+
+/** How often games turned at each move number, yours and your opponents' first mistakes apart. Moves past `cap` share the last entry. */
+export function slipsByMove(mistakes = [], cap = 20) {
+  const moves = [];
+  for (const m of mistakes) {
+    const move = Math.min(cap, Number(m.fen?.split(' ')[5]) || 1), entry = moves[move - 1] ||= { move, you: 0, opponent: 0 };
+    entry[m.by === 'you' ? 'you' : 'opponent'] += m.count || 1;
+  }
+  return Array.from({ length: moves.length }, (_, i) => moves[i] || { move: i + 1, you: 0, opponent: 0 });
+}
+
+/** The cards forgotten most often (most lapses first, then lowest ease). */
+export function hardestCards(cards = [], limit = 5) {
+  return cards.filter(c => c.lapses > 0).sort((a, b) => b.lapses - a.lapses || a.ease - b.ease).slice(0, limit);
+}

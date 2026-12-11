@@ -22,7 +22,7 @@ export function drillChoices(session) {
   for (const line of replies.length ? replies : candidates) {
     const uci = line.moves[ply];
     const previous = choices.get(uci);
-    choices.set(uci,{uci,weight:(previous?.weight||0)+1,refutation:replies.length>0});
+    choices.set(uci,{uci,weight:(previous?.weight||0)+(line.count||1),refutation:replies.length>0});
   }
   return [...choices.values()];
 }
