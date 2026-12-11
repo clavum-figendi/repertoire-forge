@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.0
+
+### Fixed
+- **Slow or seemingly dead start.** Every launch replayed every stored move with chess.js before drawing anything: about 18 seconds of blank page for a 2,500-game workspace on a desktop, far longer on a phone. The app's own storage is now checked for shape only (1.1 s for the same workspace); backup files are still replayed in full, in slices with progress. A loading state is in the page itself, so it is never blank.
+- **A workspace that failed to load was silently replaced by an empty one** on the next save. The app now stops at a recovery screen (download a copy, retry, or start fresh) and writes nothing.
+- **Analysis of larger archives could never finish.** A run threw at 20,000 positions and at 200,000 plies (about 5,000 games), losing the run and failing the same way on retry. The work limit is gone and the position limit is a per-run budget of 50,000 new evaluations: the run pauses, keeps every finished line, and Continue resumes from the cache. The analysis cache kept on load grew from 50,000 to 400,000 positions.
+- **Every save rewrote the whole workspace** (60 MB in the test above), on each grade and every 15 seconds during analysis. Storage is now three records; games and caches are rewritten only when they change. Grading went from about 480 ms to about 90 ms on that workspace. Older single-record workspaces are read as before and converted on first save.
+- **Service worker.** The page shell was cache-first forever, so a published update only arrived when `sw.js` itself changed, and a new worker could cache a stale page. The shell is now served from cache and revalidated in the background, stored only together with its scripts and styles, and open pages get a "new version is ready" notice. Responses are no longer held back until cached; a version bump copies files from the old cache instead of downloading 8 MB again; start-up no longer re-downloads the engine on every launch.
+- Importing a large PGN froze the page (about 17 s for 2,500 games); it now runs in slices with progress and Cancel.
+- The training queue sorted every card several times per repaint; it is cached.
+- Leak contexts were built by replaying every line; they are read off the graph.
+- PGN export read SAN by generating moves and stopped at 200,000 moves; it reads the graph and allows 2,000,000.
+- A storage error notice could not be dismissed; failures in handlers were silent.
+
+### Added
+- **Skip the first moves** (Settings → Analysis, `skipPlies`): opening moves accepted without an engine check. The nearest earlier option, "Theory look-up ply", was hidden under More analysis options and only applied with an opening reference; it is relabelled.
+- Leaks toolbar on one row; large numbers with thousands separators.
+
 ## 0.3.0
 
 ### Added

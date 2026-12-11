@@ -79,6 +79,7 @@ The build script uses standard javac/aapt/d8/zipalign/apksigner directly (no Gra
 - Only the first mistake of each game is used: later moves depend on it and would teach positions you should not reach.
 - Canonical position identity uses the first four FEN fields: board, active side, castling and legal en passant. Move counters are not distinct opening cards. Repetition history is not represented by FEN alone.
 - PGN branch expansion/analysis are bounded; invalid games produce warnings. Standard chess only.
+- Large archives: **Skip the first moves** (Settings → Analysis) accepts opening moves unchecked. A run evaluates at most 50,000 new positions, then pauses with everything kept; **Continue** on Home resumes. Storage is split into three IndexedDB records (`workspace`, `graphs`, `caches`) so everyday saves stay small.
 - The consolidated tree is only as correct as the analysis behind it: "correct" means no move lost more than your threshold at your depth. Moves you add by hand are trusted until an analysis marks them as mistakes. Transpositions appear once per move order, as PGN requires.
 - **Maia predictions** are under *Look deeper* in the Repertoire view. The optional first download is about 106 MB. Settings → Maia rating selects the supported 1000–2000+ buckets, defaulting to 2000+. This is not a dedicated grandmaster model and doesn’t replace Stockfish analysis or the drill’s repertoire replies.
 - Public API rate limits, CORS restrictions or outages may block online imports/theory; file import works independently. No credentials requested.
