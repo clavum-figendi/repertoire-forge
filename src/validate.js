@@ -1,5 +1,10 @@
 // Validation and sanitising of everything loaded from storage or a backup file.
 // Restored text is never trusted: it is checked here and escaped again when rendered.
+//
+// Two depths. A backup file is checked in full: every position is parsed and every move replayed
+// (`deep`, the default). The app's own storage was written from data that already passed that check,
+// so start-up only verifies its shape; replaying a large archive there kept the page blank for a
+// long time on every launch.
 import { Chess } from 'chess.js';
 import { DEFAULT_SETTINGS, positionKey } from './core.js';
 import { MAIA_RATING } from './maia.js';
@@ -11,7 +16,13 @@ export const EXPORT_DEFAULTS = Object.freeze({ content: 'consolidated', side: 'b
 const UCI = /^[a-h][1-8][a-h][1-8][qrbn]?$/;
 const sanOf = (fen, uci) => { try { return new Chess(fen).move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] }).san; } catch { return uci; } };
 
-export function validateGraph(g) {
+/** Deep validation in slices, so a large backup can be checked without freezing the page. */
+export async function validateGraphGently(g, onProgress) {
+  for (const done of graphChecks(g, true)) { onProgress?.(done); await new Promise(resolve => setTimeout(resolve, 0)); }
+}
+export function validateGraph(g, { deep = true } = {}) { for (const done of graphChecks(g, deep)) void done; }
+/** Yields the fraction checked every few thousand positions. */
+function* graphChecks(g, deep) {
   if (!g || g.version !== 1 || !g.nodes || !g.nodes[g.root] || !Number.isInteger(g.games) || g.games < 0) throw new Error('Invalid repertoire graph.');
   const entries = Object.entries(g.nodes); if (entries.length > 200000) throw new Error('Backup exceeds the 200,000-position limit.');
   if (g.lines !== undefined && (!Array.isArray(g.lines) || g.lines.length > 100000)) throw new Error('Invalid repertoire lines.');
@@ -23,23 +34,30 @@ export function validateGraph(g) {
     line.eco = typeof line.eco === 'string' && /^[A-E][0-9]{2}$/.test(line.eco) ? line.eco : '';
     for (const k of ['white', 'black', 'result', 'gameId']) if (line[k] !== undefined && typeof line[k] !== 'string') delete line[k];
   }
+  let checked = 0;
   for (const [key, n] of entries) {
-    delete n.analysis; delete n.theory; delete n.maia; new Chess(n.fen);
-    if (key !== positionKey(n.fen) || !Array.isArray(n.edges)) throw new Error('Invalid position key or edges.');
+    delete n.analysis; delete n.theory; delete n.maia;
+    if (typeof n.fen !== 'string' || !Array.isArray(n.edges)) throw new Error('Invalid position key or edges.');
+    if (deep) { new Chess(n.fen); if (key !== positionKey(n.fen)) throw new Error('Invalid position key or edges.'); }
     for (const e of n.edges) {
       if (!Number.isInteger(e.count) || e.count < 0 || typeof e.san !== 'string' || !UCI.test(e.uci)) throw new Error('Invalid move data.');
       if (!g.nodes[e.to]) throw new Error('Broken graph link.');
+      if (!deep) continue;
       const c = new Chess(n.fen); c.move({ from: e.uci.slice(0, 2), to: e.uci.slice(2, 4), promotion: e.uci[4] });
       if (positionKey(c.fen()) !== e.to) throw new Error('Illegal graph transition.');
     }
+    if (++checked % 2000 === 0) yield checked / entries.length;
   }
 }
-export function validateCards(cards) {
+export function validateCards(cards, { deep = true } = {}) {
   if (!Array.isArray(cards) || cards.length > 100000) throw new Error('Invalid cards.');
   for (const c of cards) {
+    if (typeof c?.fen !== 'string' || typeof c.id !== 'string') throw new Error('Invalid review card.');
+    if (!UCI.test(c.uci) || !['due', 'interval', 'ease', 'repetitions', 'lapses'].every(k => Number.isFinite(c[k]))) throw new Error('Invalid review card.');
+    // Shape-only checks keep what is stored; a missing move name is still filled in.
+    if (!deep && typeof c.san === 'string' && c.san) continue;
     new Chess(c.fen);
     if (c.id !== positionKey(c.fen)) throw new Error('Invalid card position identity.');
-    if (!UCI.test(c.uci) || !['due', 'interval', 'ease', 'repetitions', 'lapses'].every(k => Number.isFinite(c[k]))) throw new Error('Invalid review card.');
     const chess = new Chess(c.fen), m = chess.move({ from: c.uci.slice(0, 2), to: c.uci.slice(2, 4), promotion: c.uci[4] });
     c.san = m.san;
     if (c.kind !== undefined && !['move', 'fix', 'punish'].includes(c.kind)) delete c.kind;
@@ -49,9 +67,12 @@ export function validateCards(cards) {
   }
   return cards;
 }
-export function cleanMistakes(list) {
+export function cleanMistakes(list, { deep = true } = {}) {
   if (!Array.isArray(list)) return [];
+  const text = v => typeof v === 'string';
   return list.slice(0, 20000).filter(m => m && UCI.test(m.uci) && UCI.test(m.best) && ['you', 'opponent'].includes(m.by) && Number.isFinite(m.loss) && Number.isFinite(m.count)).map(m => {
+    // Entries this app stored are complete already; anything else is rebuilt from the position.
+    if (!deep && [m.id, m.key, m.fen, m.san, m.bestSan].every(text) && Array.isArray(m.games) && (m.reply === undefined || text(m.replySan))) return m;
     new Chess(m.fen);
     const after = new Chess(m.fen); after.move({ from: m.uci.slice(0, 2), to: m.uci.slice(2, 4), promotion: m.uci[4] });
     const reply = UCI.test(m.reply || '') ? m.reply : undefined;
@@ -63,7 +84,7 @@ export function cleanMistakes(list) {
 export function cleanCache(cache) {
   const out = {};
   if (!cache || typeof cache !== 'object') return out;
-  for (const [key, v] of Object.entries(cache).slice(0, 50000)) {
+  for (const [key, v] of Object.entries(cache).slice(0, 400000)) {
     if (typeof key !== 'string' || key.length > 100 || !v || v.source !== 'stockfish' || !Number.isInteger(v.depth)) continue;
     if (!Number.isFinite(v.scoreCp) && !Number.isFinite(v.mate)) continue;
     if (v.bestMove !== null && v.bestMove !== undefined && !UCI.test(v.bestMove)) continue;
@@ -85,7 +106,7 @@ export function cleanTheory(cache) {
 export function boundedSettings(s) {
   const out = { ...DEFAULTS, cloudUrl: s.cloudUrl?.trim() ? cloudBase(s.cloudUrl.trim()) : DEFAULT_CLOUD_URL, maiaRating: Number(s.maiaRating || MAIA_RATING) };
   if (!Number.isInteger(out.maiaRating) || out.maiaRating < 1000 || out.maiaRating > 2000 || out.maiaRating % 100) throw new Error('Invalid Maia Elo');
-  const bounds = { mistakeCp: [1, 500], depth: [4, 20], maxPly: [2, 160], theoryPlies: [0, 40], minTheoryGames: [1, 1000000], maxTheoryDrop: [0, 0.5], newPerDay: [0, 500] };
+  const bounds = { mistakeCp: [1, 500], depth: [4, 20], maxPly: [2, 160], skipPlies: [0, 80], theoryPlies: [0, 40], minTheoryGames: [1, 1000000], maxTheoryDrop: [0, 0.5], newPerDay: [0, 500] };
   for (const [k, [min, max]] of Object.entries(bounds)) {
     const v = Number(s[k] ?? DEFAULTS[k]);
     if (!Number.isFinite(v) || v < min || v > max || (k !== 'maxTheoryDrop' && !Number.isInteger(v))) throw new Error(`Invalid setting: ${k}. Expected ${min}–${max}.`);

@@ -1,6 +1,6 @@
 import { Chess } from 'chess.js';
 
-export const DEFAULT_SETTINGS = Object.freeze({ mistakeCp: 25, depth: 14, maxPly: 40, theoryPlies: 16, minTheoryGames: 20, maxTheoryDrop: 0.05, trainSide: 'both', username: '' });
+export const DEFAULT_SETTINGS = Object.freeze({ mistakeCp: 25, depth: 14, maxPly: 40, skipPlies: 0, theoryPlies: 16, minTheoryGames: 20, maxTheoryDrop: 0.05, trainSide: 'both', username: '' });
 const START = new Chess().fen();
 const LIMITS = { bytes: 20_000_000, tokens: 2_000_000, nodes: 200_000, lines: 100_000 };
 const nodeCounts = new WeakMap();
@@ -177,6 +177,7 @@ function settingsFor(settings = {}) {
   s.maxPly = Math.floor(bounded(s.maxPly, 40, 1, 512));
   s.depth = Math.floor(bounded(s.depth, 14, 1, 64));
   s.mistakeCp = bounded(s.mistakeCp, 25, 0, 100000);
+  s.skipPlies = Math.floor(bounded(s.skipPlies, 0, 0, 512));
   s.theoryPlies = Math.floor(bounded(s.theoryPlies, 16, 0, 512));
   s.minTheoryGames = bounded(s.minTheoryGames, 20, 1, 1e9);
   s.maxTheoryDrop = bounded(s.maxTheoryDrop, 0.05, 0, 1);
@@ -230,7 +231,14 @@ function isUserSide(line, turn, settings) {
  * move after an opponent's mistake ('punish'). `cache`/`theoryCache` (plain objects) persist
  * analysis between runs so a growing archive only analyses new positions.
  */
-export async function backsolve(input, { settings = {}, evaluate, theory, onProgress, signal, cache: stored = {}, theoryCache: storedTheory = {} } = {}) {
+/** Raised inside backsolve when a run has spent its budget of new engine evaluations. */
+const PAUSED = Symbol('analysis budget spent');
+/**
+ * `budget` caps the positions newly evaluated in one run (cached ones are free). When it is spent the
+ * run does not fail: lines needing more are kept as far as they were judged, counted in `stats.pending`,
+ * and finish on a later run from the cache. `settings.skipPlies` opening plies are accepted unjudged.
+ */
+export async function backsolve(input, { settings = {}, evaluate, theory, onProgress, signal, cache: stored = {}, theoryCache: storedTheory = {}, budget = 50000 } = {}) {
   const s = settingsFor(settings);
   if (typeof evaluate !== 'function') throw new Error('A real engine evaluator is required');
   abort(signal);
@@ -238,16 +246,16 @@ export async function backsolve(input, { settings = {}, evaluate, theory, onProg
   const output = emptyGraph(input.nodes[input.root]?.fen || START);
   output.games = input.games; output.warnings = [...(input.warnings || [])];
   const cache = new Map(), theoryCache = new Map(), positions = new Map(), mistakes = new Map();
-  const stats = { analyzed: 0, reused: 0, theorySkipped: 0, mistakes: 0, yourMistakes: 0, opponentMistakes: 0, punished: 0, missed: 0, lines: 0, cards: 0, truncated: 0 };
+  const stats = { analyzed: 0, reused: 0, theorySkipped: 0, skipped: 0, pending: 0, mistakes: 0, yourMistakes: 0, opponentMistakes: 0, punished: 0, missed: 0, lines: 0, cards: 0, truncated: 0 };
   let work = 0;
   async function analyze(fen) {
     abort(signal);
     const key = positionKey(fen);
     if (!cache.has(key)) {
-      if (cache.size >= 20000) throw new Error('Analysis position limit exceeded');
       const old = stored[key];
       let value;
       if (old && old.source === 'stockfish' && old.depth >= s.depth && (Number.isFinite(old.scoreCp) || Number.isFinite(old.mate))) { value = old; stats.reused++; }
+      else if (stats.analyzed >= budget) throw PAUSED;
       else { value = await interruptible(() => evaluate(fen, s), signal); abort(signal); stats.analyzed++; }
       if (!value || value.source !== 'stockfish' || (!Number.isFinite(value.scoreCp) && !Number.isFinite(value.mate))) throw new Error('Invalid Stockfish evaluation');
       const chess = new Chess(fen);
@@ -276,14 +284,18 @@ export async function backsolve(input, { settings = {}, evaluate, theory, onProg
     const resultLine = {...line, moves:[]}, seen = new Set();
     for (const k of ['mistakePly', 'mistakeBy', 'mistakeLoss', 'punished']) delete resultLine[k];
     node(output, chess.fen());
-    for (const uci of line.moves.slice(0,s.maxPly)) {
+    try { for (const uci of line.moves.slice(0,s.maxPly)) {
       abort(signal);
-      if (++work > 200000) throw new Error('Backsolve work limit exceeded');
-      if (work % 128 === 0) { await new Promise(resolve=>setTimeout(resolve,0)); abort(signal); }
+      if (++work % 128 === 0) { await new Promise(resolve=>setTimeout(resolve,0)); abort(signal); }
       const fen = chess.fen(), key = positionKey(fen), ply = resultLine.moves.length, turn = chess.turn();
       if (seen.has(key)) { stats.truncated++; break; }
       seen.add(key);
       const trained = allowedSide(line, turn, s);
+      if (ply < s.skipPlies) {
+        resultLine.moves.push(connect(output, chess, uci, 1).uci); stats.skipped++;
+        if (trained) record(fen, uci, true);
+        continue;
+      }
       let skip = false;
       if (theory && ply < s.theoryPlies) {
         const tkey = key;
@@ -297,9 +309,9 @@ export async function backsolve(input, { settings = {}, evaluate, theory, onProg
       }
       const parent = skip ? null : await analyze(fen);
       const edge = connect(output, chess, uci, 1);
-      resultLine.moves.push(edge.uci);
-      if (skip) { stats.theorySkipped++; if (trained) record(fen, edge.uci, true, { theory: true }); continue; }
+      if (skip) { resultLine.moves.push(edge.uci); stats.theorySkipped++; if (trained) record(fen, edge.uci, true, { theory: true }); continue; }
       const child = await analyze(chess.fen());
+      resultLine.moves.push(edge.uci);
       const loss = score(parent) + score(child);
       const mistake = edge.uci !== parent.bestMove && loss > s.mistakeCp;
       if (trained) { const p = position(fen); p.best = parent.bestMove; record(fen, edge.uci, !mistake, mistake ? { loss } : {}); }
@@ -333,6 +345,10 @@ export async function backsolve(input, { settings = {}, evaluate, theory, onProg
         }
         break;
       }
+    } } catch (e) {
+      // Budget spent: keep the line up to its last judged move and let a later run finish it.
+      if (e !== PAUSED) throw e;
+      resultLine.pending = true; stats.pending++;
     }
     if (line.moves.length > s.maxPly) stats.truncated++;
     output.lines.push(resultLine); stats.lines++;
@@ -441,49 +457,60 @@ const wrap = (text, width = 80) => text.split(' ').reduce((rows, word) => { cons
  * `headers(fen)` supplies extra tags; `comment(key, uci)` may return a text to attach to a move.
  */
 export function linesToPgn(lines, { graph, layout = 'tree', headers = () => ({}), comment } = {}) {
+  // Each trie entry keeps the move's SAN and the position it leads to. Both are read off the graph when it
+  // knows the move, so a large tree is written without generating a single move; unknown moves are played out.
   const groups = new Map();
   let work = 0;
   for (const line of lines) {
     const fen = line.fen || graph?.nodes[line.root || graph.root]?.fen || START;
     let trie = groups.get(fen);
-    if (!trie) { trie = new Map(); groups.set(fen,trie); }
-    const chess = new Chess(fen), seen = new Set();
+    if (!trie) groups.set(fen, trie = new Map());
+    let key = positionKey(fen), at = fen;
+    const seen = new Set();
     for (const uci of line.moves.slice(0,512)) {
-      if (++work > 200000) throw new Error('Export work limit exceeded');
-      const key = positionKey(chess.fen());
+      if (++work > 2000000) throw new Error('Export work limit exceeded');
       if (seen.has(key)) break;
       seen.add(key);
-      const m = move(chess,uci);
-      if (!trie.has(uciOf(m))) trie.set(uciOf(m), new Map());
-      trie = trie.get(uciOf(m));
+      let twig = trie.get(uci);
+      if (!twig) {
+        const edge = graph?.nodes[key]?.edges.find(e => e.uci === uci);
+        if (edge && graph.nodes[edge.to]) trie.set(uci, twig = { san: edge.san, key: edge.to, next: new Map() });
+        else {
+          const chess = new Chess(at), m = move(chess, uci);
+          twig = trie.get(uciOf(m));
+          if (!twig) trie.set(uciOf(m), twig = { san: m.san, key: positionKey(chess.fen()), fen: chess.fen(), next: new Map() });
+        }
+      }
+      key = twig.key; at = twig.fen ?? graph.nodes[key].fen; trie = twig.next;
     }
   }
-  function step(fen, uci, first) {
-    const chess = new Chess(fen), black = chess.turn() === 'b';
-    const m = move(chess,uci), note = comment?.(positionKey(fen), uciOf(m));
-    return { text: (black ? first ? fen.split(' ')[5] + '...\u00a0' : '' : fen.split(' ')[5] + '.\u00a0') + m.san + (note ? ` {${String(note).replace(/[{}]/g, '')}}` : ''), fen: chess.fen(), noted: Boolean(note) };
-  }
+  const text = (twig, uci, key, white, number, lead) => {
+    const note = comment?.(key, uci);
+    return { text: (white ? number + '. ' : lead ? number + '... ' : '') + twig.san + (note ? ` {${String(note).replace(/[{}]/g, '')}}` : ''), noted: Boolean(note) };
+  };
   // Iterative on the main line (depth = nesting of variations only), so long lines cannot overflow the stack.
-  function render(trie, fen, first = true) {
+  function render(trie, key, white, number, first = true) {
     const parts = [];
     while (trie.size) {
-      const [[uci, children], ...rest] = trie.entries(), main = step(fen, uci, first);
-      parts.push(main.text, ...rest.map(([other, tail]) => { const b = step(fen, other, true), more = render(tail, b.fen, b.noted); return `(${b.text}${more ? ' ' + more : ''})`; }));
-      first = rest.length > 0 || main.noted; trie = children; fen = main.fen;
+      const [[uci, twig], ...rest] = trie, main = text(twig, uci, key, white, number, first);
+      parts.push(main.text, ...rest.map(([other, alt]) => { const b = text(alt, other, key, white, number, true), more = render(alt.next, alt.key, !white, white ? number : number + 1, b.noted); return `(${b.text}${more ? ' ' + more : ''})`; }));
+      first = rest.length > 0 || main.noted; key = twig.key; trie = twig.next;
+      if (!white) number++;
+      white = !white;
     }
     return parts.join(' ');
   }
   function paths(trie, prefix = [], out = []) {
     if (!trie.size && prefix.length) out.push(prefix);
-    for (const [uci, children] of trie) paths(children, [...prefix, uci], out);
+    for (const entry of trie) paths(entry[1].next, [...prefix, entry], out);
     return out;
   }
   const game = (fen, trie, extra = {}) => {
-    const tags = { Event: 'Repertoire Forge', ...headers(fen), ...extra, Result: '*', ...(fen === START ? {} : { SetUp: '1', FEN: fen }) };
-    return `${Object.entries(tags).map(([k, v]) => `[${k} "${pgnText(v)}"]`).join('\n')}\n\n${wrap(`${render(trie, fen)} *`.trim())}`;
+    const tags = { Event: 'Repertoire Forge', ...headers(fen), ...extra, Result: '*', ...(fen === START ? {} : { SetUp: '1', FEN: fen }) }, fields = fen.split(' ');
+    return `${Object.entries(tags).map(([k, v]) => `[${k} "${pgnText(v)}"]`).join('\n')}\n\n${wrap(`${render(trie, positionKey(fen), fields[1] === 'w', Number(fields[5]) || 1)} *`.trim())}`;
   };
   return [...groups].flatMap(([fen, trie]) => layout === 'lines'
-    ? paths(trie).map((moves, i) => game(fen, moves.reduceRight((tail, uci) => new Map([[uci, tail]]), new Map()), { Round: String(i + 1) }))
+    ? paths(trie).map((moves, i) => game(fen, moves.reduceRight((tail, [uci, twig]) => new Map([[uci, { ...twig, next: tail }]]), new Map()), { Round: String(i + 1) }))
     : [game(fen, trie)]).join('\n\n');
 }
 export function exportPgn(graph, options) { return linesToPgn(sourceLines(graph,512), { graph, ...options }); }

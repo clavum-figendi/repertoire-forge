@@ -11,17 +11,22 @@ export function recallCards(cards, mistakes, dismissed, positions = {}) {
   return cards.filter(c => !excluded.has(c.id));
 }
 /** Complete replay once per graph; first occurrence represents transpositions. */
-export function buildContextIndex(lines, rootFen) {
+/**
+ * For every position on the given lines: how it was first reached and under which opening.
+ * With the graph the moves are read off its edges; without it each line is replayed.
+ */
+export function buildContextIndex(lines, rootFen, graph) {
   const index = new Map();
   for (const line of lines) {
-    const start = line.fen || rootFen, chess = new Chess(start), sans = [], ucis = [], added = [];
-    const remember = () => {
-      const key = positionKey(chess.fen());
-      if (!index.has(key)) { const ctx = {fen:chess.fen(),start,sans:[...sans],ucis:[...ucis]}; index.set(key,ctx); added.push(ctx); }
-    };
+    const start = line.fen || rootFen, sans = [], ucis = [], added = [];
+    const chess = graph ? null : new Chess(start);
+    let key = graph ? line.root || graph.root : positionKey(start), fen = start;
+    const remember = () => { if (!index.has(key)) { const ctx = {fen,start,sans:[...sans],ucis:[...ucis]}; index.set(key,ctx); added.push(ctx); } };
     remember();
     for (const u of line.moves || []) {
-      try { const m = chess.move({from:u.slice(0,2),to:u.slice(2,4),promotion:u[4]}); sans.push(m.san); ucis.push(u); remember(); } catch { break; }
+      if (graph) { const edge = graph.nodes[key]?.edges.find(e => e.uci === u), next = edge && graph.nodes[edge.to]; if (!next) break; sans.push(edge.san); key = edge.to; fen = next.fen; }
+      else { try { sans.push(chess.move({from:u.slice(0,2),to:u.slice(2,4),promotion:u[4]}).san); } catch { break; } fen = chess.fen(); key = positionKey(fen); }
+      ucis.push(u); remember();
     }
     const prefix = moveText(sans.slice(0,6),start) || 'starting position';
     const opening = [line.eco,line.opening].filter(Boolean).join(' · ') || `Move prefix: ${prefix}`;
