@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.0
+
+### Added
+- **Insights page** (`#/insights`, from Home): 12-week review calendar, reviews due over the next 14 days, first mistakes by move number (yours and opponents'), hardest positions, results for every opening. New calculations in `src/insights.js`: `dueForecast`, `slipsByMove`, `hardestCards`. Chart series colours are separate tokens (`--chart-1`, `--chart-2`), checked for colour-blind separation in light and dark.
+- **Whole-tree outline** in the Consolidated view: the tree as move text with indented variations; every move jumps the board.
+- **Branch export**: opened from a position in the explorer, the export can be limited to lines through it (`prefix` option of `repertoirePgn`).
+- **Drill the consolidated tree**: Play lines offers "With mistakes" or "Correct lines only"; replies are weighted by how often they were met.
+- **Practise ahead**: a round over positions that are not due, soonest first; grades do not change the schedule or the review log.
+- **Drop files anywhere**: PGNs are added, a `.json` backup is restored.
+- `?` opens the help; the welcome screen shows a worked example and names the export step.
+
+### Fixed
+- Searching leaks repainted the whole page on every keystroke; only the result list is repainted now.
+- Result bars are built from the segments that exist (a 0% segment used to shift the bar).
+
 ## 0.2.0
 
 ### Added

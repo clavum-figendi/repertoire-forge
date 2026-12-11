@@ -32,7 +32,15 @@ Analysed lines end at the first mistake and the move that punishes it. That is w
 
 ![Export](docs/screens/export.png)
 
-Home also shows your review activity and recall for the last two weeks and your results by opening. Every section has its own address, so Back, Forward and reload behave. Keys: arrows, Home and End step through a line, F flips the board; in Train, Space shows the answer, H gives a hint, 1–4 grade and U undoes the last grade.
+In the Consolidated view, **Whole tree** lists the entire tree as move text with indented variations; any move jumps the board there. Opened from a position, Export can be narrowed to the lines running through it. *Play lines* can drill either the analysed lines or the consolidated tree, where only your repertoire move counts.
+
+### Insights
+
+Home shows review activity, recall and results by opening at a glance; **All insights** opens the full picture: a 12-week review calendar, reviews coming due over the next two weeks, the move numbers at which your games turn (your first mistakes and your opponents'), the positions you forget most often, and results for every opening you play.
+
+![Insights](docs/screens/insights.png)
+
+When nothing is due, **Practise ahead** runs a round over the positions due soonest without changing their schedule. PGN files dropped anywhere on the page are added; a dropped backup is restored (after confirmation). Every section has its own address, so Back, Forward and reload behave. Keys: arrows, Home and End step through a line, F flips the board; in Train, Space shows the answer, H gives a hint, 1–4 grade and U undoes the last grade; ? opens the help.
 
 Settings hold your identity, analysis depth and threshold, opening reference and book, Maia rating, theme and board colours, and your data: JSON backup/restore (including review progress and the analysis cache).
 
