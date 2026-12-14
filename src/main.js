@@ -5,7 +5,8 @@ import { consolidate, repertoirePgn } from './consolidate.js';
 import { createEngine, getTheory, fetchGames } from './services.js';
 import { exportAnki, exportCsv, download } from './export.js';
 import { startDrill, advanceDrill, drillChoices, chooseDrillReply } from './drill.js';
-import { predictMaia, MAIA_MODEL_BYTES, MAIA_RUNTIME_BYTES, MAIA_RATING } from './maia.js';
+import { helpMarkup, bindHelp } from './help.js';
+import { predictMaia, maiaRatings, models, modelFor, ratingLabel, MAIA_RUNTIME_BYTES, MAIA_RATING } from './maia.js';
 import { appendArchiveBatch, importPgnGently } from './archive-workspace.js';
 import { cloudBase, cloudRequest, DEFAULT_CLOUD_URL } from './cloud-client.js';
 import { mountBoard, miniBoard } from './board.js';
@@ -40,7 +41,7 @@ const state = {
   ...gameDefaults, exportOptions: { ...EXPORT_DEFAULTS }, backupAt: 0, revision: 0, reforge: false, unfinished: 0,
   busy: false, task: '', controller: null, engine: null, progress: null, notice: '', error: '', storageError: '',
   background: false, backgroundController: null,
-  cloudJob: null, maiaAllowed: false, archive: null, autoAnalyseRemote: true, autoAnalysePgn: false,
+  cloudJob: null, maiaAllowed: new Set(), archive: null, autoAnalyseRemote: true, autoAnalysePgn: false,
 };
 let db, board = null, routed = false, stale = false, shown = '', noticeTimer, exported = null, branch = [];
 
@@ -233,6 +234,7 @@ function render() {
       <div class="rail-foot">
         ${state.profile ? `<div class="who" title="${esc(state.profile.platform === 'lichess' ? 'Lichess' : 'Chess.com')}"><span class="avatar">${esc(state.profile.username[0].toUpperCase())}</span><span>${esc(state.profile.username)}</span></div>` : ''}
         <button type="button" class="ghost-icon" data-action="export-dialog" aria-label="Export" title="Export">${icon('share')}</button>
+        <button type="button" class="ghost-icon help-button" data-action="help" aria-label="Help" title="Help (?)">?</button>
         <button type="button" class="ghost-icon" data-action="settings" aria-label="Settings" title="Settings">${icon('gear')}</button>
         <button type="button" class="link reset-link" data-action="reset" ${occupied() ? 'disabled' : ''}>Reset workspace</button>
       </div>
@@ -537,10 +539,14 @@ function viewRepertoire() {
     return `<li><button type="button" data-to="${esc(e.to)}"><b>${esc(e.san)}</b><span class="freq"><i style="width:${(100 * e.count / total).toFixed(0)}%"></i></span><small>${e.count}×</small>${tags}</button>${e.manual ? `<button type="button" class="ghost-icon" data-remove-move="${esc(e.uci)}" aria-label="Remove ${esc(e.san)}" title="Remove this added move" ${occupied() ? 'disabled' : ''}>${icon('trash')}</button>` : ''}</li>`;
   }).join('')}</ul>` : `<p class="muted">${compact ? (ucis.length ? 'End of this branch.' : state.cards.length ? 'No correct lines for this colour yet.' : 'Analyse your games to build the consolidated tree.') : `${state.cards.length ? 'End of this line.' : 'Nothing analysed yet.'} Play a move on the board to add your own.`}</p>`}
         ${compact ? `<p class="fine">${plural(stats.cut, 'game')} stopped before an opponent’s mistake. This view is read-only: switch to All lines to add moves, or export it as PGN.</p>${outlineMarkup()}` : ''}
-        <details class="deeper" ${state.inspection ? 'open' : ''}>
+        <details class="deeper" ${state.inspection || state.task === 'Maia' && state.busy ? 'open' : ''}>
           <summary>${icon('search')}Look deeper</summary>
-          <div class="deeper-actions"><button type="button" class="button small" data-action="evaluate" ${occupied() ? 'disabled' : ''}>Stockfish</button><button type="button" class="button small" data-action="theory" ${occupied() ? 'disabled' : ''}>Opening database</button><button type="button" class="button small" data-action="maia" ${occupied() ? 'disabled' : ''}>Maia (human moves)</button><button type="button" class="button small" data-action="copy-fen">Copy FEN</button></div>
-          <div id="insight">${insightMarkup()}</div>
+          <div class="deeper-actions"><button type="button" class="button small" data-action="evaluate" ${occupied() ? 'disabled' : ''}>Stockfish</button><button type="button" class="button small" data-action="theory" ${occupied() ? 'disabled' : ''}>Opening database</button><button type="button" class="button small" data-action="copy-fen">Copy FEN</button></div>
+          <div class="maia-controls">
+            <label>Maia rating<select id="maia-rating" ${occupied() ? 'disabled' : ''}>${ratingOptions()}</select></label>
+            <button type="button" class="button small" data-action="maia" ${occupied() ? 'disabled' : ''}>Maia (human moves)</button>
+          </div>
+          <div id="insight" aria-live="polite">${insightMarkup()}</div>
         </details>
       </section>
     </div>`;
@@ -576,6 +582,15 @@ function yourMoveBlock(card) {
     <p>${kind === 'fix' ? `You played <span class="tag bad">${esc(card.playedSan || '?')}</span>${card.loss ? `, losing ${(card.loss / 100).toFixed(1)}` : ''}. Stockfish’s choice replaces it.` : kind === 'punish' ? 'Your opponent just erred. This is the move that makes them pay.' : `${card.source === 'theory' ? 'Book move' : 'Your own move'}${card.seen ? `, played in ${card.seen} game${card.seen === 1 ? '' : 's'}` : ''}.`}</p>
   </div>`;
 }
+const maiaRating = () => state.settings.maiaRating || MAIA_RATING;
+function ratingOptions() {
+  return [3, 2].map(version => {
+    const options = maiaRatings.filter(r => modelFor(r) === version).reverse().map(r =>
+      `<option value="${r}" ${r === maiaRating() ? 'selected' : ''}>${ratingLabel(r)}</option>`).join('');
+    return `<optgroup label="Maia-${version} · ${version === 3 ? 'Elo' : 'rating groups'}">${options}</optgroup>`;
+  }).join('');
+}
+
 function insightMarkup() {
   const key = currentKey(), data = state.inspection?.key === key ? state.inspection : null;
   if (!data) return '<p class="fine">Stockfish, the Lichess opening explorer and Maia run on demand.</p>';
@@ -599,7 +614,15 @@ function insightMarkup() {
 
     }
   }
-  if (data.maia) out.push(`<p><b>Maia-2 · ${esc(data.maiaRating || MAIA_RATING)}</b> predicts</p>${data.maia.slice(0, 5).map(m => `<div class="theory-row"><b>${esc(sanOf(fen, m.uci))}</b><span>${(100 * m.probability).toFixed(1)}%</span></div>`).join('')}`);
+  if (data.maia) {
+    const rating = data.maiaRating;
+    const rows = data.maia.slice(0, 5).map(m => {
+      const pct = (100 * m.probability).toFixed(1);
+      return `<div class="theory-row maia-row"><b>${esc(sanOf(fen, m.uci))}</b><span class="freq"><i style="width:${pct}%"></i></span><span>${pct}%</span></div>`;
+    });
+    out.unshift(`<p><b>Maia-${modelFor(rating)} · ${ratingLabel(rating)}</b> · ${fen.split(' ')[1] === 'w' ? 'White' : 'Black'} to move</p>
+      ${rows.length ? '<p class="fine">Predicted move frequency for equally rated players. Use Stockfish to check move quality.</p>' + rows.join('') : '<p class="fine">No legal moves in this position.</p>'}`);
+  }
   return out.join('');
 }
 
@@ -755,18 +778,7 @@ function dialogs() {
   <dialog id="settings-dialog" class="sheet" aria-label="Settings"><form id="settings-form" method="dialog">
     <header><h2>Settings</h2><button type="button" class="ghost-icon" data-action="close-dialog" aria-label="Close">${icon('x')}</button></header>
     <div class="sheet-body">
-      <details class="help"><summary>Help &amp; getting started</summary>
-        <h3>Build your repertoire</h3><p>Import PGNs or fetch games by username on Home. Set your username and training colour here, then analyse your games. Sound moves you played become recall cards. The first mistake in each line is kept with its immediate refutation; later moves are pruned. Transpositions share a position.</p>
-        <h3>Browse and analyse</h3><p>Repertoire lets you follow and extend lines. Under Look deeper, Stockfish shows three candidate moves with scores, reached depth and continuations up to eight full moves. Increase Stockfish depth here for deeper searches; this takes longer. Scores are from the side-to-move perspective, in pawns; # means mate. Lines are predictions, not guaranteed replies.</p>
-        <p>Opening database bars show White wins / draws / Black wins, always in that order, plus game counts and move popularity, like Lichess. These are historical outcomes, not engine win probabilities. The selected Masters, Lichess or custom PGN book supplies the reference. Maia predicts likely human moves, not optimal play.</p>
-        <h3>Consolidated tree</h3><p>Analysed lines end at the first mistake and its refutation: that is what you train on. The consolidated tree is the clean version of the same repertoire: one move of yours in every position (your sound move, the engine’s fix where you erred, or a move you added by hand), every sound reply you met, and no mistakes. Browse it in Repertoire, where Whole tree lists every branch, drill it under Play lines, or export it (all of it, or only the lines through the position you are looking at) as PGN for a study, a coach or another trainer.</p>
-        <h3>Insights</h3><p>All insights on Home shows your review calendar, what is coming due, the move numbers at which your games turn, the positions you forget most often and your results in every opening.</p>
-        <h3>Large archives</h3><p>Skip the first moves (Settings → Analysis) accepts the opening moves of every game without an engine check, which saves most of the time on lines you already trust. One run evaluates up to 50,000 new positions; beyond that it pauses, keeps everything, and Continue on Home picks up where it stopped.</p>
-        <h3>Train and review</h3><p>Train asks you to play the remembered move. Reveal or try your answer, then grade recall for spaced repetition. Focus narrows a session to fixes, punishments or one colour. When nothing is due, Practise ahead goes over the positions due soonest without changing their schedule. Line drills play through the repertoire and stop at exhaustion or a mistake/refutation. Leaks groups mistakes and missed punishments from your games.</p>
-        <h3>Keyboard</h3><p><kbd>←</kbd> <kbd>→</kbd> step through a line, <kbd>Home</kbd> <kbd>End</kbd> jump to its start or end, <kbd>F</kbd> flips the board. <kbd>?</kbd> opens this help. In Train: <kbd>Space</kbd> shows the answer, <kbd>H</kbd> gives a hint, <kbd>1</kbd>–<kbd>4</kbd> grade, <kbd>U</kbd> undoes the last grade.</p>
-        <h3>Cloud processing</h3><p>On-device processing is the default. Optional Cloudflare processing sends your public Lichess username and settings to the hosted backend; keep the tab open, or resume the job later in the same tab. It uses bounded, node-limited Stockfish analysis and currently skips no opening theory. Direct Chess.com fetching uses on-device or the native CLI. Free quotas still apply. Restore the downloaded JSON here, then delete the cloud job when finished.</p>
-        <h3>Backups and privacy</h3><p>Your local repertoire and progress live in this browser/device, not an account. Export JSON regularly and restore it to transfer between web and Android. Export offers the repertoire as PGN (consolidated or with mistakes), and the cards as an Anki deck or CSV. Importing or syncing more games grows your repertoire; cached analysis can be reused. Clearing site data deletes local work. Cancel preserves the previous repertoire; browser capacity stops keep completed imports.</p>
-      </details>
+      ${helpMarkup()}
       <section><h3>You</h3>
         <label>Your username<input name="username" maxlength="40" value="${esc(s.username)}" placeholder="Name as it appears in your PGNs"><small>Only your moves become repertoire; the other side’s moves become replies to prepare for.</small></label>
         <label>Train<select name="trainSide">${[['both', 'Both colours'], ['white', 'White only'], ['black', 'Black only']].map(([k, l]) => `<option value="${k}" ${s.trainSide === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
@@ -778,10 +790,10 @@ function dialogs() {
         <label>Skip the first moves<input name="skipMoves" type="number" min="0" max="40" step="1" value="${Math.ceil(s.skipPlies / 2)}" required><small>Moves of each game accepted without an engine check: 0 checks everything, 5 starts at move 6. Saves time on openings you trust; mistakes inside the skipped moves are not found.</small></label>
         <label>Opening reference<select id="theory-source" name="source">${[['masters', 'Lichess Masters'], ['lichess', 'Lichess 2200+ players'], ['book', 'Your own book PGN'], ['none', 'None (engine only)']].map(([k, l]) => `<option value="${k}" ${state.source === k ? 'selected' : ''}>${l}</option>`).join('')}</select><small>Well-known theory moves are accepted without engine checks.</small></label>
         <label class="file-line">${icon('book')}<span>${state.book ? `${state.book.games} book games loaded` : 'Import a book PGN'}</span><input type="file" id="book-file" accept=".pgn,.txt" class="sr-only"></label>
+        <label>Maia rating<select name="maiaRating">${ratingOptions()}</select><small>Maia-2 groups ratings from 2000 upward. Choose 2100–2800 for individual Maia-3 predictions. Both players use the selected rating.</small></label>
         <details><summary>More analysis options</summary><div class="form-grid">
           ${num('maxPly', 'Analyse up to ply (half-move)', 2, 160, 1)}${num('theoryPlies', 'Use the opening reference up to ply', 0, 40, 1)}${num('minTheoryGames', 'Min theory games', 1, 1000000, 1)}${num('maxTheoryDrop', 'Max expected-score drop', 0, 0.5, 0.01)}
         </div>
-        <label>Maia rating<select name="maiaRating">${Array.from({ length: 11 }, (_, i) => 1000 + i * 100).map(elo => `<option value="${elo}" ${elo === (s.maiaRating || MAIA_RATING) ? 'selected' : ''}>${elo === 1000 ? 'Below 1100' : elo === 2000 ? '2000+' : elo}</option>`).join('')}</select></label>
         <label>Cloud backend<input name="cloudUrl" type="url" value="${esc(s.cloudUrl || DEFAULT_CLOUD_URL)}"></label></details>
       </section>
       <section><h3>Appearance</h3>
@@ -827,7 +839,7 @@ function dialogs() {
       <p class="fine">For a complete copy of your games, repertoire and review progress, use Backup in Settings.</p>
     </div>
   </form></dialog>
-  <dialog id="maia-dialog" class="mini" aria-label="Maia predictions"><h2>Load Maia?</h2><p>About ${Math.round((MAIA_MODEL_BYTES + MAIA_RUNTIME_BYTES) / 1_000_000)} MB, downloaded once, then it predicts human moves on this device. Popularity, not quality.</p><div class="row end"><button type="button" class="button" data-action="close-dialog">Cancel</button><button type="button" class="button primary" data-action="load-maia">Load Maia</button></div></dialog>`;
+  <dialog id="maia-dialog" class="mini" aria-label="Maia predictions"><h2 id="maia-title"></h2><p id="maia-size"></p><p>Predictions run on this device. Your position stays private. The model estimates what a player might choose, with no guarantee of playing strength.</p><div class="row end"><button type="button" class="button" data-action="close-dialog">Cancel</button><button type="button" class="button primary" data-action="load-maia">Load Maia</button></div></dialog>`;
 }
 
 // ---------- board per view ----------
@@ -1136,11 +1148,19 @@ async function inspect(kind) {
     if (!signal.aborted) state.inspection = result;
   });
 }
+function requestMaia() {
+  const rating = maiaRating(), version = modelFor(rating);
+  if (state.maiaAllowed.has(version)) return inspectMaia();
+  $('#maia-title').textContent = `Load Maia-${version} · ${ratingLabel(rating)}?`;
+  $('#maia-size').textContent = `Up to ${Math.round((models[version].bytes + MAIA_RUNTIME_BYTES) / 1_000_000)} MB including the shared runtime. Your browser can reuse cached files.`;
+  $('#maia-dialog').showModal();
+}
 async function inspectMaia() {
   const fen = currentFen(), key = currentKey();
   await task('Maia', async signal => {
-    const rating = state.settings.maiaRating || MAIA_RATING;
-    const maia = await predictMaia(fen, { signal, rating });
+    const rating = maiaRating(), graph = explored();
+    const priorFens = [graph.root, ...state.path].slice(-8, -1).map(k => graph.nodes[k].fen);
+    const maia = await predictMaia(fen, { signal, rating, priorFens });
     signal.throwIfAborted();
     const previous = state.inspection?.key === key ? state.inspection : { key };
     state.inspection = { ...previous, key, maia, maiaRating: rating };
@@ -1241,6 +1261,19 @@ async function addFiles(files, isBook = false) {
   if (added && !isBook && state.autoAnalysePgn) await grow();
 }
 function bind() {
+  bindHelp();
+  const rating = $('#maia-rating');
+  if (rating) rating.onchange = () => {
+    state.settings = { ...state.settings, maiaRating: Number(rating.value) };
+    const settingsSelect = $('[name="maiaRating"]');
+    for (const option of settingsSelect.options) option.defaultSelected = option.value === rating.value;
+    settingsSelect.value = rating.value;
+    if (state.inspection?.maia) {
+      delete state.inspection.maia;
+      $('#insight').innerHTML = insightMarkup();
+    }
+    save();
+  };
   if ($('#auto-analyse-remote')) $('#auto-analyse-remote').onchange = e => { state.autoAnalyseRemote=e.target.checked; };
   if ($('#auto-analyse-pgn')) $('#auto-analyse-pgn').onchange = e => { state.autoAnalysePgn=e.target.checked; };
   if ($('#leak-sort')) $('#leak-sort').onchange = e => { state.leakSort = e.target.value; state.leakLimit = 100; render(); };
@@ -1322,6 +1355,7 @@ function bind() {
       const values = Object.fromEntries(new FormData(sf));
       const before = state.settings, was = state.source;
       state.settings = boundedSettings({ ...values, skipPlies: 2 * Number(values.skipMoves), theme: values.theme || before.theme, boardTheme: values.boardTheme || before.boardTheme });
+      if (before.maiaRating !== state.settings.maiaRating && state.inspection) delete state.inspection.maia;
       state.source = values.source;
       // The repertoire is cut by these: until the next analysis it still reflects the old values.
       const outdated = state.cards.length > 0 && (was !== state.source || ['username', 'trainSide', 'mistakeCp', 'depth', 'maxPly', 'skipPlies', 'theoryPlies', 'minTheoryGames', 'maxTheoryDrop'].some(k => before[k] !== state.settings[k]));
@@ -1354,7 +1388,7 @@ async function runAction(action) {
     'export-copy': async () => { await copyText(exported.pgn); $('#export-stats').textContent = 'PGN copied to the clipboard.'; },
     hint: () => { state.hint = true; render(); },
     cram: startCram, 'end-cram': () => { Object.assign(state, { cram: null, answer: null, hint: false, reviewId: null, session: { done: 0, right: 0 } }); render(); },
-    help: () => { const help = $('#settings-dialog .help'); $('#settings-dialog').showModal(); help.open = true; help.scrollIntoView(); },
+    help: () => { const help = $('#settings-dialog .help'); $('#settings-dialog').showModal(); help.open = true; help.parentElement.scrollTop = 0; $('#help-search').focus({ preventScroll: true }); },
     'undo-grade': async () => {
       const u = state.undo; if (!u) return;
       state.cards = state.cards.map(c => c.id === u.card.id ? u.card : c); state.reviewLog.pop();
@@ -1373,8 +1407,8 @@ async function runAction(action) {
     next: () => { const e = continuations()[0]; if (e) { state.path.push(e.to); state.inspection = null; render(); } },
     last: () => { let e; const seen = new Set(state.path); while ((e = continuations()[0]) && !seen.has(e.to) && state.path.length < 200) { state.path.push(e.to); seen.add(e.to); } state.inspection = null; render(); },
     evaluate: () => inspect('evaluate'), theory: () => inspect('theory'),
-    maia: () => state.maiaAllowed ? inspectMaia() : $('#maia-dialog').showModal(),
-    'load-maia': () => { $('#maia-dialog').close(); state.maiaAllowed = true; return inspectMaia(); },
+    maia: requestMaia,
+    'load-maia': () => { $('#maia-dialog').close(); state.maiaAllowed.add(modelFor(maiaRating())); return inspectMaia(); },
     'copy-fen': async () => { await copyText(currentFen()); notify('FEN copied.'); },
     'resume-cloud': () => task('Cloud processing', signal => continueCloudJob(signal)),
     'delete-cloud': async () => { if (state.cloudJob) { const j = state.cloudJob; await cloudRequest(j.base, `/jobs/${j.id}`, { method: 'DELETE', token: j.token }); state.cloudJob = null; sessionStorage.removeItem('repertoire-cloud-job'); render(); } },

@@ -1,0 +1,50 @@
+import { test, expect } from '@playwright/test';
+
+test('help is searchable on mobile and Enter never saves settings', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 700 });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Help', exact: true }).click();
+  const search = page.getByRole('searchbox', { name: 'Search help' });
+  await expect(search).toBeFocused();
+  await search.fill('maia 2500');
+  await search.press('Enter');
+  await expect(page.locator('#help-status')).toHaveText('1 matching topic');
+  await expect(page.getByText(/Try 2300 and 2500/)).toBeVisible();
+  await search.fill('qzx');
+  await expect(page.locator('#help-status')).toContainText('No matches');
+  await page.getByRole('button', { name: 'Close', exact: true }).click();
+  await page.keyboard.press('?');
+  await expect(search).toHaveValue('');
+  await expect(page.locator('.help-topics details:visible')).toHaveCount(10);
+  expect(await page.locator('#settings-dialog .sheet-body').evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+});
+
+test('Maia-3 is opt-in, remembers Elo and keeps Maia-2 consent separate', async ({ page }) => {
+  const downloads = [];
+  page.on('request', r => { if (r.url().includes('.onnx')) downloads.push(r.url()); });
+  await page.goto('/');
+  await page.getByRole('button', { name: 'try sample games' }).click();
+  await page.locator('.nav [data-view="repertoire"]').click();
+  await page.locator('.deeper summary').click();
+  const rating = page.locator('#maia-rating');
+  await rating.selectOption('2500');
+  await page.locator('[data-action="maia"]').click();
+  await expect(page.locator('#maia-dialog')).toContainText('Maia-3 · 2500');
+  await expect(page.locator('#maia-dialog')).toContainText('35 MB');
+  expect(downloads).toHaveLength(0);
+  await page.locator('[data-action="load-maia"]').click();
+  await expect(page.locator('#insight')).toContainText('Maia-3 · 2500', { timeout: 30000 });
+  await expect(page.locator('.maia-row')).toHaveCount(5);
+  await rating.selectOption('2300');
+  await expect(page.locator('.maia-row')).toHaveCount(0);
+  await page.locator('[data-action="maia"]').click();
+  await expect(page.locator('#insight')).toContainText('Maia-3 · 2300');
+  expect(downloads.filter(url => /\.onnx($|\?v=)/.test(url))).toHaveLength(1);
+  await rating.selectOption('2000');
+  await page.locator('[data-action="maia"]').click();
+  await expect(page.locator('#maia-dialog')).toContainText('Maia-2 · 2000+');
+  await page.getByRole('button', { name: 'Cancel' }).click();
+  await rating.selectOption('2700');
+  await page.reload();
+  await expect(rating).toHaveValue('2700');
+});

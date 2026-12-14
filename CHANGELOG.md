@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Pick 2100–2800 Elo in Look deeper to run Maia-3 on the current line. The existing Maia-2 groups remain available. Each model asks before its first load in a session.
+- Search Help from the ? button for examples, keyboard shortcuts and troubleshooting. Settings now fits narrow screens.
+
 - Search Games with **/** and combine player, ECO, opening and variation terms with side, result and first mistake filters. Loading more keeps the existing rows in place.
 - Reviews no longer scan every cached position when saving. Deeper Stockfish evaluations now persist even when the number of positions stays the same.
 - Opening statistics ignore mistakes in hypothetical PGN variations. Missing results no longer appear as wins or losses.

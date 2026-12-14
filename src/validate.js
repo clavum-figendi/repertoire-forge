@@ -7,7 +7,7 @@
 // long time on every launch.
 import { Chess } from 'chess.js';
 import { DEFAULT_SETTINGS, positionKey } from './core.js';
-import { MAIA_RATING } from './maia.js';
+import { MAIA_RATING, maiaRatings } from './maia.js';
 import { cloudBase, DEFAULT_CLOUD_URL } from './cloud-client.js';
 
 export const BOARD_THEMES = Object.freeze(['slate', 'wood', 'green']);
@@ -105,7 +105,7 @@ export function cleanTheory(cache) {
 }
 export function boundedSettings(s) {
   const out = { ...DEFAULTS, cloudUrl: s.cloudUrl?.trim() ? cloudBase(s.cloudUrl.trim()) : DEFAULT_CLOUD_URL, maiaRating: Number(s.maiaRating || MAIA_RATING) };
-  if (!Number.isInteger(out.maiaRating) || out.maiaRating < 1000 || out.maiaRating > 2000 || out.maiaRating % 100) throw new Error('Invalid Maia Elo');
+  if (!maiaRatings.includes(out.maiaRating)) throw new Error('Invalid Maia Elo');
   const bounds = { mistakeCp: [1, 500], depth: [4, 20], maxPly: [2, 160], skipPlies: [0, 80], theoryPlies: [0, 40], minTheoryGames: [1, 1000000], maxTheoryDrop: [0, 0.5], newPerDay: [0, 500] };
   for (const [k, [min, max]] of Object.entries(bounds)) {
     const v = Number(s[k] ?? DEFAULTS[k]);

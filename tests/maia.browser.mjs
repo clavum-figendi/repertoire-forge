@@ -49,6 +49,32 @@ try {
   // Upstream PyTorch example: Nf1 ~0.66, not a fabricated uniform policy.
   assert.equal(results[0].moves[0].uci, 'd2f1');
   assert.ok(results[0].moves[0].probability > 0.60 && results[0].moves[0].probability < 0.72);
+  const high = await page.evaluate(async () => {
+    const { predictMaia, Chess } = window.maiaHarness;
+    const board = new Chess(), priorFens = [board.fen()];
+    board.move('e4');
+    const predictions = [];
+    for (const rating of [2300, 2500, 2700, 2800]) {
+      predictions.push(await predictMaia(board.fen(), { rating, priorFens }));
+    }
+    return predictions;
+  });
+  for (const [i, moves] of high.entries()) {
+    assert.equal(moves.length, 20);
+    assert.ok(Math.abs(moves.reduce((n, m) => n + m.probability, 0) - 1) < 1e-6);
+    if (i) assert.notDeepEqual(moves, high[i - 1]);
+  }
+  const legalSets = await page.evaluate(async fens => {
+    const sets = [];
+    for (const fen of fens) {
+      const moves = await window.maiaHarness.predictMaia(fen, { rating: 2500 });
+      sets.push(moves.map(m => m.uci).sort());
+    }
+    return sets;
+  }, results.map(r => r.fen));
+  assert.deepEqual(legalSets, results.map(r => r.legal));
+  console.log('Maia-3 top moves', high.map(m => m[0]));
+  assert.equal(requests.filter(url => url.includes('maia3_5m') && url.endsWith('.onnx')).length, 1);
   const cancellation = await page.evaluate(async () => {
     const { predictMaia, Chess } = window.maiaHarness;
     const controller = new AbortController();

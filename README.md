@@ -17,7 +17,7 @@ A chess repertoire grown from the games you actually play. Import your Lichess o
 4. **Leaks.** Your recurring mistakes ranked by how often they happen times how much they cost, and your opponents' slips with how often you punished or missed them. Every leak opens on the board or goes straight to practice.
 5. **Train.** *Review* shows due positions (fixes and punishments first, then your most frequent lines, with a daily limit for new ones); play the move on the board, then grade Again/Hard/Good/Easy (keys 1–4) with the next interval shown on each button. *Play lines* plays your repertoire against the replies you meet, as often as you met them.
 
-The **Repertoire** view shows White and Black separately: arrows for your move (green), the fix (red for the old move), punishments (gold) and opponents' replies weighted by frequency (blue). Play any move on the board to add it; a move you added can be removed again. *Look deeper* runs Stockfish, the Lichess opening explorer or Maia-2 (opt-in, about 106 MB, predicts human moves) on demand.
+The **Repertoire** view shows White and Black separately: arrows for your move (green), the fix (red for the old move), punishments (gold) and opponents' replies weighted by frequency (blue). Play any move on the board to add it; a move you added can be removed again. *Look deeper* runs Stockfish, the Lichess opening explorer or Maia (opt-in human move predictions) on demand.
 
 ### The consolidated tree
 
@@ -81,7 +81,8 @@ The build script uses standard javac/aapt/d8/zipalign/apksigner directly (no Gra
 - PGN branch expansion/analysis are bounded; invalid games produce warnings. Standard chess only.
 - Large archives: **Skip the first moves** (Settings → Analysis) accepts opening moves unchecked. A run evaluates at most 50,000 new positions, then pauses with everything kept; **Continue** on Home resumes. Storage is split into three IndexedDB records (`workspace`, `graphs`, `caches`) so everyday saves stay small.
 - The consolidated tree is only as correct as the analysis behind it: "correct" means no move lost more than your threshold at your depth. Moves you add by hand are trusted until an analysis marks them as mistakes. Transpositions appear once per move order, as PGN requires.
-- **Maia predictions** are under *Look deeper* in the Repertoire view. The optional first download is about 106 MB. Settings → Maia rating selects the supported 1000–2000+ buckets, defaulting to 2000+. This is not a dedicated grandmaster model and doesn’t replace Stockfish analysis or the drill’s repertoire replies.
+- **Maia predictions** are under *Repertoire → Look deeper*. Choose 2100–2800 in steps of 100 for Maia-3 5M (about 35 MB with the runtime). The selected Elo applies to both players. Maia-3 uses up to seven preceding positions from the current line. The default 2000+ group and lower groups still use Maia-2 rapid (about 106 MB with the runtime). Each model loads on demand from the app’s own origin. A prediction is an estimate of move frequency, with no guarantee of FIDE strength or accuracy at extreme ratings. Stockfish still evaluates mistakes and drills still use repertoire replies.
+- **Help** opens with the ? button or the question mark key. Search for a task such as “backup”, “Maia” or “no cards”.
 - Public API rate limits, CORS restrictions or outages may block online imports/theory; file import works independently. No credentials requested.
 - Statistical theory sources, licenses and links are listed in SOURCES.md. No copyrighted textbook content is bundled.
 
