@@ -42,7 +42,7 @@ function parseGame(tokens, headers) {
     } else {
       token = token.replace(/^\d+\.(?:\.\.)?/, '').replace(/[!?]+$/g, '');
       if (!token || /^\.+$|^\$\d+$|^(?:1-0|0-1|1\/2-1\/2|\*)$/.test(token)) continue;
-      path = [...path, uciOf(move(chess, token))];
+      path.push(uciOf(move(chess, token)));
       if (path.length > 2048) throw new Error('Game ply limit exceeded');
     }
   }
@@ -238,7 +238,7 @@ const PAUSED = Symbol('analysis budget spent');
  * run does not fail: lines needing more are kept as far as they were judged, counted in `stats.pending`,
  * and finish on a later run from the cache. `settings.skipPlies` opening plies are accepted unjudged.
  */
-export async function backsolve(input, { settings = {}, evaluate, theory, onProgress, signal, cache: stored = {}, theoryCache: storedTheory = {}, budget = 50000 } = {}) {
+export async function backsolve(input, { settings = {}, evaluate, theory, onProgress, onCacheChange, signal, cache: stored = {}, theoryCache: storedTheory = {}, budget = 50000 } = {}) {
   const s = settingsFor(settings);
   if (typeof evaluate !== 'function') throw new Error('A real engine evaluator is required');
   abort(signal);
@@ -263,7 +263,11 @@ export async function backsolve(input, { settings = {}, evaluate, theory, onProg
         if (!value.bestMove || !/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(value.bestMove)) throw new Error('Engine omitted a legal UCI best move');
         move(chess, value.bestMove);
       }
-      cache.set(key, structuredClone(value)); stored[key] = structuredClone(value);
+      cache.set(key, structuredClone(value));
+      if (value !== old) {
+        stored[key] = structuredClone(value);
+        onCacheChange?.();
+      }
     }
     const evaluation = cache.get(key);
     node(output, fen).analysis = evaluation;
@@ -282,7 +286,7 @@ export async function backsolve(input, { settings = {}, evaluate, theory, onProg
     abort(signal);
     const chess = new Chess(line.fen || input.nodes[line.root || input.root].fen);
     const resultLine = {...line, moves:[]}, seen = new Set();
-    for (const k of ['mistakePly', 'mistakeBy', 'mistakeLoss', 'punished']) delete resultLine[k];
+    for (const k of ['mistakePly', 'mistakeBy', 'mistakeLoss', 'punished', 'pending']) delete resultLine[k];
     node(output, chess.fen());
     try { for (const uci of line.moves.slice(0,s.maxPly)) {
       abort(signal);
@@ -301,7 +305,11 @@ export async function backsolve(input, { settings = {}, evaluate, theory, onProg
         const tkey = key;
         if (!theoryCache.has(tkey)) {
           const data = storedTheory[tkey] || await interruptible(() => theory(fen), signal); abort(signal);
-          theoryCache.set(tkey, data); storedTheory[tkey] = data;
+          theoryCache.set(tkey, data);
+          if (storedTheory[tkey] !== data) {
+            storedTheory[tkey] = data;
+            onCacheChange?.();
+          }
         }
         const data = theoryCache.get(tkey);
         skip = theorySkip(data, uci, turn, s);

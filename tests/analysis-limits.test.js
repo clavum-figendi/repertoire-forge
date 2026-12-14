@@ -106,3 +106,24 @@ test('a PGN file is split into games and imported in slices with the same result
   assert.equal((await importPgnGently('', undefined)).games, 0);
   await assert.rejects(importPgnGently(text, undefined, { signal: AbortSignal.abort() }), { name: 'AbortError' });
 });
+
+test('deeper evaluations invalidate saved caches even when the position count stays fixed', async () => {
+  const graph = importPgn(game('Me', 'A', '1. e4 e5'));
+  const cache = {};
+  let writes = 0;
+  const run = () => backsolve(graph, {
+    settings: { depth: 12 }, cache, evaluate: evaluator().evaluate,
+    onCacheChange: () => { writes++; },
+  });
+  await run();
+  const count = Object.keys(cache).length;
+  assert.ok(count > 0);
+  assert.equal(writes, count);
+  await run();
+  assert.equal(writes, count);
+  cache[graph.root].depth = 6;
+  await run();
+  assert.equal(writes, count + 1);
+  assert.equal(Object.keys(cache).length, count);
+  assert.equal(cache[graph.root].depth, 14);
+});

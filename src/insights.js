@@ -120,8 +120,10 @@ export function reviewSummary(log = [], cards = [], now = Date.now(), span = 14)
 export function openingStats(lines = [], analysed = [], username = '', unnamed = () => 'Unclassified') {
   const user = username.trim().toLowerCase(), out = new Map();
   if (!user) return [];
-  const slipped = new Set();
-  for (const line of analysed) if (line.mistakeBy === 'you' && line.game !== undefined) slipped.add(line.game);
+  const slipped = new Map();
+  for (const line of analysed) {
+    if (line.game !== undefined && !line.manual && !slipped.has(line.game)) slipped.set(line.game, line.mistakeBy === 'you');
+  }
   const seen = new Set();
   for (const line of lines) {
     if (line.game === undefined || seen.has(line.game)) continue;
@@ -133,7 +135,7 @@ export function openingStats(lines = [], analysed = [], username = '', unnamed =
     entry.games++;
     if (line.result === '1/2-1/2') entry.draws++;
     else if (line.result === '1-0' || line.result === '0-1') entry[(line.result === '1-0') === (side === 'w') ? 'wins' : 'losses']++;
-    if (slipped.has(line.game)) entry.slips++;
+    if (slipped.get(line.game)) entry.slips++;
     out.set(id, entry);
   }
   return [...out.values()].sort((a, b) => b.games - a.games || (a.name < b.name ? -1 : 1));

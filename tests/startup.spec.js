@@ -67,3 +67,47 @@ test('skipping the first moves is a visible setting, and a paused analysis can b
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await expect(page.getByLabel('Skip the first moves')).toHaveValue('5');
 });
+
+test('game filters combine across fields and load more preserves visible rows on mobile', async ({ page }) => {
+  const graph = importPgn(Array.from({ length: 65 }, (_, i) =>
+    `[White "Guest ${i}"]\n[Black "Me"]\n[ECO "B20"]\n[Variation "Wing Gambit"]\n\n1. e4 c5 0-1`
+  ).join('\n\n'));
+  await page.setViewportSize({ width: 375, height: 800 });
+  await open(page, workspace({ graph, sourceGraph: graph, cards: [] }));
+  await page.locator('.nav [data-view="games"]').click();
+  const rows = page.locator('.game-list li');
+  await expect(rows).toHaveCount(60);
+  const first = await rows.first().elementHandle();
+  await page.locator('[data-action="more-games"]').click();
+  await expect(rows).toHaveCount(65);
+  expect(await first.evaluate(el => el.isConnected)).toBe(true);
+  await page.keyboard.press('/');
+  await expect(page.locator('#game-search')).toBeFocused();
+  await page.keyboard.type('wing B20 guest 64');
+  await page.selectOption('#gameSide', 'b');
+  await page.selectOption('#gameResult', 'win');
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toContainText('Guest 64');
+  await page.selectOption('#gameSlip', 'you');
+  await expect(page.locator('#game-count')).toContainText('No matches');
+  await page.click('#clear-games');
+  await expect(rows).toHaveCount(60);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(375);
+});
+
+test('a deeper Stockfish pass updates stored evaluations without adding positions', async ({ page }) => {
+  const graph = importPgn('[White "Me"]\n[Black "A"]\n\n1. e4 *');
+  await open(page, workspace({ graph, sourceGraph: graph, analysisCache: {}, cards: [], source: 'none' }));
+  await page.locator('.nav [data-view="games"]').click();
+  for (const depth of [6, 8]) {
+    await page.getByRole('button', { name: 'Settings', exact: true }).click();
+    await page.locator('[name="depth"]').fill(String(depth));
+    await page.getByRole('button', { name: 'Save', exact: true }).click();
+    await page.locator('[data-action="grow"]').click();
+    await expect.poll(async () => {
+      const cache = (await records(page)).caches?.analysisCache || {};
+      return [Object.keys(cache).length, cache[graph.root]?.depth];
+    }, { timeout: 20000 }).toEqual([2, depth]);
+    await expect(page.locator('.taskbar')).toBeHidden();
+  }
+});

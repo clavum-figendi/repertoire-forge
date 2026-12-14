@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Search Games with **/** and combine player, ECO, opening and variation terms with side, result and first mistake filters. Loading more keeps the existing rows in place.
+- Reviews no longer scan every cached position when saving. Deeper Stockfish evaluations now persist even when the number of positions stays the same.
+- Opening statistics ignore mistakes in hypothetical PGN variations. Missing results no longer appear as wins or losses.
+- Restoring a workspace clears previous search filters and practice progress for the current session.
+
 ## 0.4.0
 
 ### Fixed
