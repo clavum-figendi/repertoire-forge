@@ -10,7 +10,11 @@
 - Opening statistics ignore mistakes in hypothetical PGN variations. Missing results no longer appear as wins or losses.
 - Restoring a workspace clears previous search filters and practice progress for the current session.
 - **Chess rules built for bulk work** (`src/position.js`) replace chess.js in the app and the cloud worker. With 2,500 games on a desktop: importing takes 1 s instead of 33 s, analysing again from the cache 0.5 s instead of 4 s, replaying a backup 1.6 s instead of 16 s, and the games take 40% less memory. Results are the same to the letter; chess.js stays as the reference the tests play against. A Chess.com archive is read 13 times faster.
-- Adding games, or a move of your own, no longer copies the whole archive first: the new graph shares every position it does not change (`forkGraph` in `src/core.js`).
+- **Games are stored without their positions.** The positions of an archive follow from its games but made up 95% of a workspace: 63 of 66 MB with 2,500 games. Now only the games are stored and kept in memory; importing, backing up and browsing games that were not analysed yet build the positions when they need them (`Archive` in `src/archive-workspace.js`), in short turns. On a phone-speed processor that workspace opens in 0.6 s instead of 4.1 s, uses 9 MB instead of 92 MB, and a move of your own is added in 0.2 s instead of 6.7 s. Checkpoints during an import write 2 MB instead of 63 MB. Workspaces of earlier versions are read as before and rewritten once after the first start; backup files are unchanged.
+- Saves are sealed as soon as they are written, so closing the page right after a grade no longer risks losing it.
+- Analysis keeps the verdict of each position (best move, score, depth) and no longer its variations, which were dropped at the next start anyway.
+- Adding a PGN to an archive changes a copy that shares every position it does not touch (`forkGraph` in `src/core.js`) instead of a full copy.
+- A game whose FEN header is shortened, or names an en-passant square no pawn can use, starts from the right position in the explorer.
 
 ## 0.4.0
 

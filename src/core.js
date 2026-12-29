@@ -1,10 +1,10 @@
-import { Position, START } from './position.js';
+import { Position, START, cached } from './position.js';
 
 export const DEFAULT_SETTINGS = Object.freeze({ mistakeCp: 25, depth: 14, maxPly: 40, skipPlies: 0, theoryPlies: 16, minTheoryGames: 20, maxTheoryDrop: 0.05, trainSide: 'both', username: '' });
 const LIMITS = { bytes: 20_000_000, tokens: 2_000_000, nodes: 200_000, lines: 100_000 };
 const nodeCounts = new WeakMap(), names = new WeakMap();
 export function positionKey(fen) { return fen.trim().split(/\s+/).slice(0, 4).join(' '); }
-function emptyGraph(fen = START) { return { version: 1, root: positionKey(fen), nodes: {}, games: 0, warnings: [], lines: [] }; }
+function emptyGraph(fen = START) { return { version: 1, root: new Position(fen).key(), nodes: {}, games: 0, warnings: [], lines: [] }; }
 // A fork is an independent copy that shares its positions with the original until either side changes one:
 // adding a few games to a large archive costs those games, not the archive. `owned` holds the positions a
 // graph no longer shares; graphs that were never forked own everything.
@@ -39,14 +39,58 @@ function connect(graph, position, token, count = 0, manual = false) {
   if (!edge) edge = append(from, { uci, san, to: to.key, count });
   else edge.count += count;
   if (manual) edge.manual = true;
+  to.visits += count;
   return edge;
 }
-const RESULTS = { '1-0': 'white', '1/2-1/2': 'draws', '0-1': 'black' };
+const RESULTS = new Map([['1-0', 'white'], ['1/2-1/2', 'draws'], ['0-1', 'black']]);
 // Written out per outcome: an edge built from parts takes half as much memory again, and archives have 200,000.
 const FIRST_SEEN = {
   '': (uci, san, to) => ({ uci, san, to, count: 1 }), white: (uci, san, to) => ({ uci, san, to, count: 1, white: 1 }),
   draws: (uci, san, to) => ({ uci, san, to, count: 1, draws: 1 }), black: (uci, san, to) => ({ uci, san, to, count: 1, black: 1 }),
 };
+/** Enter the lines of one game. It counts once per position and move, however often it passes there; a result belongs to the moves played. */
+function enter(graph, start, lines) {
+  const counted = new Set(), visit = ({ key, fen }) => { const at = node(graph, fen, key); if (!counted.has(at)) { counted.add(at); at.visits++; } return at; };
+  for (const { plies, result } of lines) {
+    const outcome = RESULTS.get(result) ?? '';
+    let from = visit(start);
+    for (const ply of plies) {
+      const to = visit(ply);
+      let edge = edgeOf(from, ply.uci);
+      if (!edge) { edge = append(from, FIRST_SEEN[outcome](ply.uci, ply.san, to.key)); counted.add(edge); }
+      else if (!counted.has(edge)) { edge.count++; for (const k of RESULTS.values()) edge[k] = (edge[k] || 0) + (k === outcome ? 1 : 0); counted.add(edge); }
+      from = to;
+    }
+  }
+}
+/** Play the next move and describe where it leads: {uci, san, key, fen}. */
+function step(position, move) { const { uci, san } = position.move(move), key = position.key(); return { uci, san, key, fen: position.fen(key) }; }
+/**
+ * The positions of imported games, built again from their lines alone. Yields after every game, so that a
+ * large archive can be rebuilt in turns.
+ */
+export function* positionsOf({ root, lines }) {
+  const graph = { nodes: {} }, begin = line => new Position(line.fen ?? `${line.root ?? root} 0 1`);
+  /** What a line played; stored lines are legal, a damaged one counts up to where it breaks. */
+  const replay = line => {
+    const position = begin(line), plies = [];
+    try { for (const uci of line.moves) plies.push(step(position, uci)); } catch { /* the rest cannot be played */ }
+    return { plies, result: line.result };
+  };
+  for (let i = 0; i < lines.length; yield) {
+    const line = lines[i++], start = begin(line);
+    if (line.manual) {
+      // Played by hand: it only adds what no game has shown before.
+      for (const uci of line.moves) if (edgeOf(node(graph, start.fen()), uci)) start.advance(uci); else connect(graph, start, uci, 0, true);
+      continue;
+    }
+    const played = [replay(line)];
+    while (line.game !== undefined && lines[i]?.game === line.game && !lines[i].manual) played.push(replay(lines[i++]));
+    enter(graph, { key: start.key(), fen: start.fen() }, played);
+  }
+  if (!lines.length) node(graph, START);
+  return graph.nodes;
+}
 /** A movetext token without its move number and annotation; empty when it is not a move. */
 function notation(token) {
   if (token.charCodeAt(0) < 65) token = token.replace(/^\d+\.(?:\.\.)?/, '');
@@ -68,8 +112,7 @@ function readGame(tokens, headers) {
     } else {
       const text = notation(token);
       if (!text) continue;
-      const { uci, san } = position.move(text), key = position.key();
-      plies.push({ uci, san, key, fen: position.fen(key) });
+      plies.push(step(position, text));
       if (plies.length > 2048) throw new Error('Game ply limit exceeded');
     }
   }
@@ -117,12 +160,11 @@ function header(token, headers) {
   if (match) headers[match[1]] = match[2].replace(/\\(["\\])/g, '$1');
   return true;
 }
-const archiveIds = new WeakMap();
+const archiveIds = new WeakMap(), idsOf = graph => cached(archiveIds, graph, () => new Set(graph.lines.map(line => line.gameId).filter(Boolean)));
 /** One copy of each name, opening and result per graph. Detached from the PGN it was cut from, which could not be freed otherwise. */
 function namesOf(graph) {
-  const known = names.get(graph) || new Map();
-  names.set(graph, known);
-  return text => { let name = known.get(text); if (name === undefined) known.set(name = (' ' + text).slice(1), name); return name; };
+  const known = cached(names, graph, () => new Map());
+  return text => cached(known, text, () => (' ' + text).slice(1));
 }
 function canonicalGameId(site) {
   const lichess=/^https:\/\/lichess\.org\/(?:game\/)?([a-zA-Z0-9]{8})(?:\/(?:white|black))?$/.exec(site||'');
@@ -130,12 +172,13 @@ function canonicalGameId(site) {
   const chesscom=/^https:\/\/(?:www\.)?chess\.com\/game\/(live|daily)\/(\d+)$/.exec(site||'');
   return chesscom ? `https://www.chess.com/game/${chesscom[1]}/${chesscom[2]}` : undefined;
 }
+/** Would these downloaded games add anything? Told from their links, before a single move is read. */
+export function bringsGames(graph, text) { return [...text.matchAll(/^\[Site "([^"]*)"\]/gm)].some(([, site]) => !idsOf(graph).has(canonicalGameId(site))); }
 export function importPgn(text, existingGraph, {deduplicate=false, maxStoredPlies=2048, mutate=false, strict=false} = {}) {
   if (typeof text !== 'string' || text.length > LIMITS.bytes) throw new Error('PGN input exceeds 20 MB limit');
   const graph = existingGraph ? (mutate ? existingGraph : forkGraph(existingGraph)) : emptyGraph(), named = namesOf(graph);
   graph.lines ||= [];
-  let ids;
-  if(deduplicate){ids=archiveIds.get(graph)||new Set(graph.lines.map(line=>line.gameId).filter(Boolean));archiveIds.set(graph,ids);}
+  const ids = deduplicate ? idsOf(graph) : undefined;
   const tokens = tokenizePgn(text.replace(/^\uFEFF/, ''));
   if (tokens.length > LIMITS.tokens) throw new Error('PGN token limit exceeded');
   let headers = {}, moves = [], gameNumber = 0, variationDepth = 0, importWork = 0;
@@ -145,26 +188,16 @@ export function importPgn(text, existingGraph, {deduplicate=false, maxStoredPlie
     try {
       const gameId = canonicalGameId(headers.Link)||canonicalGameId(headers.Site);
       if(gameId && ids?.has(gameId)){moves=[];headers={};variationDepth=0;return;}
-      const { start, lines } = readGame(moves, headers), fen = headers.FEN || START, root = named(positionKey(fen)), work = lines.reduce((sum,plies)=>sum+Math.min(plies.length,maxStoredPlies),0);
+      const { start, lines } = readGame(moves, headers), fen = headers.FEN || START, root = named(start.key), work = lines.reduce((sum,plies)=>sum+Math.min(plies.length,maxStoredPlies),0);
       if (graph.lines.length + lines.length > LIMITS.lines) throw new Error('Line limit exceeded');
       importWork += work;
       if (importWork > 1_000_000) throw new Error('PGN expanded work limit exceeded');
       // Everything that can fail comes before the first change, so a game is added whole or not at all.
       const count = nodeCounts.get(graph) ?? Object.keys(graph.nodes).length;
       if (count + work >= LIMITS.nodes && count + new Set(lines.flatMap(plies=>[start,...plies.slice(0,maxStoredPlies)]).map(ply=>ply.key).filter(key=>!graph.nodes[key])).size > LIMITS.nodes) throw new Error('Position limit exceeded');
-      // A game counts once per position and move, however often it passes there; its result belongs to the moves played.
-      const counted = new Set(), visit = ({ key, fen }) => { const at = node(graph, fen, key); if (!counted.has(at)) { counted.add(at); at.visits++; } return at; };
-      for (const [index, plies] of lines.entries()) {
-        const result = index ? '*' : headers.Result || moves.findLast(token=>Object.hasOwn(RESULTS,token)) || '*', outcome = Object.hasOwn(RESULTS,result) ? RESULTS[result] : '';
-        if (plies.length > maxStoredPlies) plies.length = maxStoredPlies;
-        let from = visit(start);
-        for (const ply of plies) {
-          const to = visit(ply);
-          let edge = edgeOf(from, ply.uci);
-          if (!edge) { edge = append(from, FIRST_SEEN[outcome](ply.uci, ply.san, to.key)); counted.add(edge); }
-          else if (!counted.has(edge)) { edge.count++; for (const k of ['white','draws','black']) edge[k] = (edge[k] || 0) + (k === outcome ? 1 : 0); counted.add(edge); }
-          from = to;
-        }
+      const played = lines.map((plies, index) => ({ plies: plies.slice(0, maxStoredPlies), result: index ? '*' : headers.Result || moves.findLast(token=>RESULTS.has(token)) || '*' }));
+      enter(graph, start, played);
+      for (const { plies, result } of played) {
         graph.lines.push({ root, fen: named(fen), moves: plies.map(ply=>ply.uci), opening: named((headers.Opening || '').slice(0, 250)), variation: named((headers.Variation || '').slice(0, 250)), eco: /^[A-E][0-9]{2}$/.test(headers.ECO || '') ? named(headers.ECO) : '', white: named(headers.White || ''), black: named(headers.Black || ''), result: named(result), game: graph.games, ...(gameId?{gameId}:{}) });
       }
       if(gameId)ids?.add(gameId);
@@ -186,7 +219,7 @@ export function importPgn(text, existingGraph, {deduplicate=false, maxStoredPlie
     }
   }
   flush();
-  node(graph, graph.nodes[graph.root]?.fen || START);
+  if (!graph.lines.length) node(graph, START);
   return graph;
 }
 
@@ -237,7 +270,8 @@ function allowedSide(line, turn, settings) {
   const user = settings.username.trim().toLowerCase();
   return !user || (turn === 'w' ? line.white : line.black)?.toLowerCase() === user;
 }
-function sourceLines(graph, maxPly) {
+/** The lines of a graph; those of early versions, which kept none, are read off its moves. */
+export function sourceLines(graph, maxPly = 512) {
   if (graph.lines) return graph.lines;
   const lines = [];
   function walk(key, moves, visited, fen) {
@@ -284,7 +318,7 @@ export async function backsolve(input, { settings = {}, evaluate, theory, onProg
   if (typeof evaluate !== 'function') throw new Error('A real engine evaluator is required');
   abort(signal);
   const lines = sourceLines(input, s.maxPly);
-  const output = emptyGraph(input.nodes[input.root]?.fen || START);
+  const output = emptyGraph(lines.find(line => line.fen && (line.root || input.root) === input.root)?.fen ?? input.nodes[input.root]?.fen);
   output.games = input.games; output.warnings = [...(input.warnings || [])];
   const cache = new Map(), theoryCache = new Map(), positions = new Map(), mistakes = new Map();
   const stats = { analyzed: 0, reused: 0, theorySkipped: 0, skipped: 0, pending: 0, mistakes: 0, yourMistakes: 0, opponentMistakes: 0, punished: 0, missed: 0, lines: 0, cards: 0, truncated: 0 };
@@ -304,9 +338,9 @@ export async function backsolve(input, { settings = {}, evaluate, theory, onProg
         if (!value.bestMove || !/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(value.bestMove)) throw new Error('Engine omitted a legal UCI best move');
         board.move(value.bestMove);
       }
-      cache.set(key, structuredClone(value));
+      cache.set(key, value);
       if (value !== old) {
-        stored[key] = structuredClone(value);
+        stored[key] = value;
         onCacheChange?.();
       }
     }
@@ -328,7 +362,7 @@ export async function backsolve(input, { settings = {}, evaluate, theory, onProg
     const chess = new Position(line.fen || input.nodes[line.root || input.root].fen);
     const resultLine = {...line, moves:[]}, seen = new Set();
     for (const k of ['mistakePly', 'mistakeBy', 'mistakeLoss', 'punished', 'pending']) delete resultLine[k];
-    node(output, chess.fen());
+    node(output, chess.fen()).visits++;
     try { for (const uci of line.moves.slice(0,s.maxPly)) {
       abort(signal);
       if (++work % 128 === 0) { await new Promise(resolve=>setTimeout(resolve,0)); abort(signal); }
@@ -354,7 +388,7 @@ export async function backsolve(input, { settings = {}, evaluate, theory, onProg
         }
         const data = theoryCache.get(tkey);
         skip = theorySkip(data, uci, turn, s);
-        node(output, fen).theory = structuredClone(data);
+        node(output, fen).theory = data;
       }
       const parent = skip ? null : await analyze(fen);
       const edge = connect(output, chess, uci, 1);
@@ -405,7 +439,6 @@ export async function backsolve(input, { settings = {}, evaluate, theory, onProg
   }
   // Position identity is global; lines are the authoritative path provenance.
   // Consumers must traverse lines, not recombine edges, after pruning.
-  for (const n of Object.values(output.nodes)) n.visits = input.nodes[n.key]?.visits || 0;
   const cards = [];
   for (const p of positions.values()) {
     const sound = [...p.plays.values()].filter(x => x.ok).sort((a, b) => b.count - a.count || (a.uci < b.uci ? -1 : 1));
@@ -476,16 +509,6 @@ export function addMove(input, key, uci) {
   });
   if (!reached && !existing.has(lineId({ root: key, moves: [edge.uci] }))) additions.set('', { root: key, fen: input.nodes[key].fen, moves: [edge.uci], manual: true });
   graph.lines = [...lines, ...additions.values()];
-  return graph;
-}
-/** Add a line played by hand, with every position and move it needs. */
-export function addPath(input, line) {
-  const graph = forkGraph(input), position = new Position(line.fen);
-  for (const uci of line.moves) {
-    if (edgeOf(graph.nodes[position.key()] ?? { edges: [] }, uci)) position.move(uci);
-    else connect(graph, position, uci, 0, true);
-  }
-  graph.lines = [...graph.lines || [], { ...line, manual: true }];
   return graph;
 }
 /**

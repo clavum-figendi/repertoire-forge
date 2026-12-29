@@ -28,12 +28,31 @@ test('the page shows a loading state at once, and an older single-record workspa
   const stored = await records(page);
   expect(stored.workspace.split).toBe(true); expect(stored.workspace.graph).toBeUndefined(); expect(stored.workspace.cards.length).toBe(2);
   expect(stored.graphs.graph.games).toBe(1); expect(Object.keys(stored.caches.analysisCache).length).toBe(1);
+  expect(stored.graphs.sourceGraph.lines[0].moves).toEqual(['e2e4', 'e7e5', 'g1f3', 'b8c6']); expect(stored.graphs.sourceGraph.nodes, 'positions follow from the moves').toBeUndefined();
   await page.reload(); await page.waitForFunction(() => window.__forgeReady);
   await page.locator('.nav [data-view="games"]').click();
   await expect(page.locator('.page-head .sub')).toContainText('1 imported');
   await expect(page.locator('.game-list li')).toHaveCount(1);
   await page.locator('.nav [data-view="repertoire"]').click();
   await expect(page.locator('.replies b')).toHaveText(['e4']);
+});
+
+test('positions are rewritten out of storage after the first start, and still there for own moves, reloads and backups', async ({ page }) => {
+  const data = workspace(), sourceGraph = importPgn('[White "Me"]\n[Black "A"]\n[Result "1-0"]\n\n1. e4 e5 2. Nf3 Nc6 3. Bb5 1-0');
+  await open(page, { ...data, sourceGraph });
+  await expect.poll(async () => { const { graphs } = await records(page); return graphs && [graphs.graph.nodes !== undefined, graphs.sourceGraph.nodes === undefined]; }).toEqual([true, true]);
+  await page.locator('.nav [data-view="repertoire"]').click();
+  await page.getByRole('button', { name: 'd2 white pawn' }).click(); await page.getByRole('button', { name: 'd4 empty' }).click();
+  await expect(page.getByRole('status')).toContainText('Added d4');
+  await page.reload(); await page.waitForFunction(() => window.__forgeReady);
+  await expect(page.locator('.replies b')).toHaveText(['e4', 'd4']);
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  const pending = page.waitForEvent('download');
+  await page.getByRole('button', { name: 'Backup (JSON)' }).click();
+  const backup = JSON.parse(await fs.readFile(await (await pending).path(), 'utf8')), d4 = positionKey(at('d4'));
+  expect(Object.keys(backup.sourceGraph.nodes).sort()).toEqual([...Object.keys(sourceGraph.nodes), d4].sort());
+  expect(backup.sourceGraph.nodes[positionKey(at())].edges.map(e => [e.san, e.count, e.manual])).toEqual([['e4', 1, undefined], ['d4', 0, true]]);
+  expect(backup.sourceGraph.lines.at(-1)).toMatchObject({ moves: ['d2d4'], manual: true });
 });
 
 test('a workspace that cannot be read is never overwritten: the app offers a copy, a retry or a fresh start', async ({ page }) => {

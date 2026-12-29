@@ -24,7 +24,8 @@ const fromOf = move => move & 127, toOf = move => move >> 7 & 127, promotionOf =
 
 // An archive repeats the same few thousand moves: each spelling exists once.
 const ucis = new Map(), texts = new Map(), rows = new Map(), clocks = new Map();
-const cached = (map, key, make) => { let value = map.get(key); if (value === undefined) map.set(key, value = make()); return value; };
+/** The value of `key`, made on first use. */
+export const cached = (map, key, make) => { let value = map.get(key); if (value === undefined) map.set(key, value = make()); return value; };
 const uciOf = move => { const key = move & 0x1ffff; return cached(ucis, key, () => spelled(NAMES[fromOf(move)] + NAMES[toOf(move)] + (promotionOf(move) ? KINDS[promotionOf(move)] : ''))); };
 /** The one copy of a move's spelling, for graphs that come out of storage with a copy per edge. */
 export const spelled = text => cached(texts, text, () => text);
@@ -117,6 +118,13 @@ export class Position {
     const san = exact && !promotionOf(exact) ? bare : this.#name(move);
     this.#play(move);
     return { uci: uciOf(move), san: spelled(this.isCheck() ? san + (this.hasMoves() ? '+' : '#') : san) };
+  }
+
+  /** Play a UCI move without spelling it out; false when it is not legal. */
+  advance(uci) {
+    const move = this.#byUci(uci);
+    if (move) this.#play(move);
+    return move !== 0;
   }
 
   #writeRow(row) {

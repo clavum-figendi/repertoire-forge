@@ -1,4 +1,53 @@
-import {importPgn, forkGraph} from './core.js';
+import {importPgn, forkGraph, positionsOf, sourceLines, bringsGames} from './core.js';
+import {Position} from './position.js';
+
+const pause = () => new Promise(resolve => setTimeout(resolve, 0));
+/**
+ * The games of a workspace. Their positions follow from the lines, and only importing, backing up and
+ * browsing games that were not analysed yet need them: `nodes` builds them when they are first read,
+ * `rest` lets them go again. In storage an archive is its lines (a copy has no `nodes`).
+ */
+export class Archive {
+  #nodes;
+  constructor(graph) {
+    const { version, root, games, warnings, lines, nodes } = graph;
+    Object.assign(this, { version, root, games, warnings, lines: lines ?? sourceLines(graph) });
+    this.#nodes = nodes;
+  }
+  get nodes() {
+    const building = positionsOf(this);
+    while (!this.#nodes) this.#nodes = building.next().value;
+    return this.#nodes;
+  }
+  /** Build the positions ahead of use, in short turns that keep the page responsive. */
+  async wake(signal) {
+    for (const building = positionsOf(this); !this.#nodes; await pause()) {
+      signal?.throwIfAborted();
+      for (const until = performance.now() + 8; !this.#nodes && performance.now() < until;) this.#nodes = building.next().value;
+    }
+  }
+  rest() { this.#nodes = undefined; }
+  /** Add downloaded games in place, skipping the ones it has. */
+  async append(text, { signal, ...options } = {}) {
+    if (bringsGames(this, text)) await this.wake(signal);
+    return appendArchiveBatch(this, text, options);
+  }
+  /** The archive with a line played by hand. */
+  with(line) { return new Archive({ ...this, lines: [...this.lines, { ...line, manual: true }] }); }
+  /** The archive without the hand-played lines that play `uci` in the position `key`. */
+  without(key, uci) {
+    const plays = ({ fen, moves }) => {
+      const position = new Position(fen);
+      for (const move of moves) {
+        if (move === uci && position.key() === key) return true;
+        if (!position.advance(move)) break;
+      }
+      return false;
+    };
+    return new Archive({ ...this, lines: this.lines.filter(line => !line.manual || !plays(line)) });
+  }
+  toJSON() { return { ...this, nodes: this.nodes }; }
+}
 
 // One game is staged atomically by the parser. Earlier completed games stay usable.
 export function appendArchiveBatch(graph,text,{maxStoredPlies=80}={}) {
@@ -32,6 +81,7 @@ export function splitPgn(text) {
  */
 export async function importPgnGently(text, existing, { deduplicate = false, signal, onProgress, batch = 40 } = {}) {
   const games = splitPgn(text.replace(/^\uFEFF/, ''));
+  await existing?.wake?.(signal);
   let graph = existing ? forkGraph(existing) : null;
   for (let i = 0; i < games.length || !graph; i += batch) {
     signal?.throwIfAborted();
@@ -40,7 +90,7 @@ export async function importPgnGently(text, existing, { deduplicate = false, sig
     // Warnings number games within their batch: renumber them within the file.
     for (let w = known; w < graph.warnings.length; w++) graph.warnings[w] = graph.warnings[w].replace(/^Game (\d+)/, (_, n) => `Game ${i + Number(n)}`);
     onProgress?.(Math.min(games.length, i + batch), games.length);
-    await new Promise(resolve => setTimeout(resolve, 0));
+    await pause();
   }
   return graph;
 }

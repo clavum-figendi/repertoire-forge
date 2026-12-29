@@ -1,13 +1,13 @@
 import { indexGames, filterGames } from './game-search.js';
-import { Position, START } from './position.js';
-import { positionKey, sanOf, backsolve, reviewCard, addMove, removeMove, addPath, forkGraph } from './core.js';
+import { Position, START, cached } from './position.js';
+import { positionKey, sanOf, backsolve, reviewCard, addMove, removeMove } from './core.js';
 import { consolidate, repertoirePgn } from './consolidate.js';
 import { createEngine, getTheory, fetchGames } from './services.js';
 import { exportAnki, exportCsv, download } from './export.js';
 import { startDrill, advanceDrill, drillChoices, chooseDrillReply } from './drill.js';
 import { helpMarkup, bindHelp } from './help.js';
 import { predictMaia, maiaRatings, models, modelFor, ratingLabel, MAIA_RUNTIME_BYTES, MAIA_RATING } from './maia.js';
-import { appendArchiveBatch, importPgnGently } from './archive-workspace.js';
+import { Archive, importPgnGently } from './archive-workspace.js';
 import { cloudBase, cloudRequest, DEFAULT_CLOUD_URL } from './cloud-client.js';
 import { mountBoard, miniBoard } from './board.js';
 import { wdlPercentages, variationText } from './analysis-display.js';
@@ -53,8 +53,9 @@ function snapshot() {
 }
 // The workspace is stored as three records so that everyday saves stay small: `workspace` (cards, review
 // log, settings: written on every change), `graphs` (the games and the repertoire) and `caches` (engine
-// and opening look-ups). The two heavy records are rewritten only when their fingerprint changes; a
-// fingerprint is the objects' identity plus the sizes that grow when they are extended in place.
+// and opening look-ups). The last two are rewritten only when their fingerprint changes; a fingerprint is
+// the objects' identity plus the sizes that grow when they are extended in place. Games and the reference
+// book are stored without their positions, which made up most of a workspace (see Archive).
 // Deeper analysis overwrites existing keys. Track writes without enumerating the cache on every grade.
 let cacheRevision = 0;
 const fingerprints = () => ({
@@ -63,13 +64,11 @@ const fingerprints = () => ({
 });
 const unchanged = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
 let written = { graphs: [], caches: [] };
-const record = key => new Promise((resolve, reject) => { const req = db.transaction('state').objectStore('state').get(key); req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
 /** The stored workspace, whichever layout it was written in (one record before 0.4, three since). */
 async function stored() {
-  const light = await record('workspace');
-  if (!light?.split) return light;
-  const [graphs, caches] = await Promise.all([record('graphs'), record('caches')]);
-  return { ...light, ...graphs, ...caches };
+  const store = db.transaction('state').objectStore('state');
+  const [light, graphs, caches] = await Promise.all(['workspace', 'graphs', 'caches'].map(key => new Promise((resolve, reject) => { const req = store.get(key); req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); })));
+  return light?.split ? { ...light, ...graphs, ...caches } : light;
 }
 async function persist() {
   if (!db) throw new Error('IndexedDB is unavailable');
@@ -82,9 +81,16 @@ async function persist() {
     if (!unchanged(marks.graphs, before.graphs)) store.put({ graph, sourceGraph, book }, 'graphs');
     if (!unchanged(marks.caches, before.caches)) store.put({ analysisCache, theoryCache }, 'caches');
     tx.oncomplete = resolve; tx.onerror = tx.onabort = () => { written = { graphs: [], caches: [] }; reject(tx.error); };
+    // Sealed at once, not after a round trip to the page, so that leaving the app right away loses nothing.
+    tx.commit?.();
   });
 }
-async function save() { try { await persist(); state.storageError = ''; } catch (e) { state.storageError = `Could not save on this device: ${e.message}. Download a backup from Settings.`; renderNotice(); } }
+async function save() {
+  try { await persist(); state.storageError = ''; } catch (e) { state.storageError = `Could not save on this device: ${e.message}. Download a backup from Settings.`; renderNotice(); }
+  settle();
+}
+/** Until the games are analysed the explorer shows them all. After that only tasks need their positions. */
+function settle() { if (!occupied() && state.graph !== state.sourceGraph) state.sourceGraph?.rest(); }
 /** Paint first, then write: a slow disk must never let a late repaint wipe what the user has typed since. */
 function commit() { render(); return save(); }
 /** Checkpoints during long work: at least `least` ms apart, and never more than about a tenth of the time spent writing. */
@@ -156,28 +162,31 @@ function continuations() {
   return [...counts.values()].map(e => ({ ...e, san: node?.edges.find(x => x.uci === e.uci)?.san || sanOf(currentFen(), e.uci), to: node?.edges.find(x => x.uci === e.uci)?.to })).filter(e => e.to).sort((a, b) => b.count - a.count);
 }
 const plural = (n, word, many = word + 's') => `${n.toLocaleString('en')} ${n === 1 ? word : many}`;
-/** Positions still to analyse in games added since the last analysis (0 when up to date). */
-const pendingPositions = memo((source, games, grownGames, maxPly, cache, skip) => {
-  const seen = new Set();
-  if (games <= grownGames) return 0;
-  // Imported lines follow graph edges, so positions are read off the graph without replaying moves.
-  for (const line of source.lines || []) {
-    if (line.game !== undefined && line.game < grownGames) continue;
-    let key = line.root || source.root;
-    for (const [ply, uci] of line.moves.slice(0, maxPly).entries()) {
-      if (ply >= skip && !cache[key]) seen.add(key);
-      const edge = source.nodes[key]?.edges.find(e => e.uci === uci);
-      if (!edge) break;
-      key = edge.to;
+const counted = { by: [], keys: null, lines: 0 };
+/** Positions still to analyse in games added since the last analysis (0 when up to date). Lines are only ever appended, so during an import the count goes on where it stopped. */
+function estimatePositions() {
+  const { games, lines } = state.sourceGraph || state.graph, { grownGames, analysisCache } = state, { maxPly, skipPlies } = state.settings;
+  const by = games > grownGames ? [lines, grownGames, maxPly, skipPlies, analysisCache, cacheRevision] : [];
+  if (!unchanged(by, counted.by)) Object.assign(counted, { by, keys: new Set(), lines: 0 });
+  for (; by.length && counted.lines < lines.length && counted.keys.size <= 100000; counted.lines++) {
+    const line = lines[counted.lines];
+    if (line.game < grownGames) continue;
+    const position = new Position(line.fen);
+    for (let ply = 0; ply < Math.min(line.moves.length, maxPly); ply++) {
+      if (ply >= skipPlies) { const key = position.key(); if (!analysisCache[key]) counted.keys.add(key); }
+      if (!position.advance(line.moves[ply])) break;
     }
-    if (seen.size > 100000) break;
   }
-  return seen.size;
+  return counted.keys?.size ?? 0;
+}
+const movePairs = new Map();
+// A PGN without opening tags still groups usefully by its first move pair.
+const firstMoves = ({ fen, moves }) => cached(movePairs, [fen, ...moves.slice(0, 2)].join(), () => {
+  const position = new Position(fen), sans = [];
+  try { for (const uci of moves.slice(0, 2)) sans.push(position.move(uci).san); } catch { /* a damaged line is named by what can be played */ }
+  return moveText(sans, fen) || 'Unclassified';
 });
-const estimatePositions = () => { const source = state.sourceGraph || state.graph; return pendingPositions(source, source.games, state.grownGames, state.settings.maxPly, state.analysisCache, state.settings.skipPlies, state.revision, cacheRevision); };
-// A PGN without opening tags still groups usefully by its first move pair, read off the graph.
-const firstMoves = (graph, line) => { const sans = []; let key = line.root || graph.root; for (const uci of line.moves.slice(0, 2)) { const edge = graph.nodes[key]?.edges.find(e => e.uci === uci); if (!edge) break; sans.push(edge.san); key = edge.to; } return moveText(sans, graph.nodes[line.root || graph.root]?.fen) || 'Unclassified'; };
-const openings = memo((source, games, graph, username) => openingStats(source.lines, graph.lines, username, line => firstMoves(source, line)));
+const openings = memo((source, games, graph, username) => openingStats(source.lines, graph.lines, username, firstMoves));
 const gameIndex = memo(indexGames);
 const matchingGames = memo(filterGames);
 function indexedGames() {
@@ -464,9 +473,8 @@ function orphanDismissals() {
   const ids = new Set(state.mistakes.map(m => m.id));
   return state.dismissed.filter(id => !ids.has(id)).map(id => {
     const key = state.dismissedPositions[id];
-    const node = key && (state.graph.nodes[key] || state.sourceGraph?.nodes[key]);
     const ctx = key ? contexts().get(key) : null;
-    return { id, key, fen: node?.fen || null, opening: ctx?.opening || 'Opening context unavailable', line: ctx ? moveText(ctx.sans, ctx.start) : '' };
+    return { id, key, fen: key ? positionKey(key) + ' 0 1' : null, opening: ctx?.opening || 'Opening context unavailable', line: ctx ? moveText(ctx.sans, ctx.start) : '' };
   });
 }
 function orphanRow(o) {
@@ -879,7 +887,7 @@ async function addOwnMove(uci) {
     if (known) { state.path.push(known.to); state.inspection = null; return render(); }
     state.graph = addMove(state.graph, key, uci);
     // The archive keeps the addition too: the next analysis starts from there.
-    state.sourceGraph = addPath(state.sourceGraph || state.graph, { root: state.graph.root, fen: rootFen(), moves: [...(pathUcis() || []), uci], white: state.side === 'w' ? you() : '', black: state.side === 'b' ? you() : '' });
+    state.sourceGraph = (state.sourceGraph || new Archive(state.graph)).with({ root: state.graph.root, fen: rootFen(), moves: [...(pathUcis() || []), uci], white: state.side === 'w' ? you() : '', black: state.side === 'b' ? you() : '' });
     const edge = state.graph.nodes[key].edges.find(e => e.uci === uci);
     state.path.push(edge.to); state.inspection = null; state.reforge = state.cards.length > 0;
     await commit();
@@ -890,8 +898,7 @@ async function removeOwnMove(uci) {
   try {
     const key = currentKey(), san = sanOf(currentFen(), uci);
     state.graph = removeMove(state.graph, key, uci);
-    // The games archive holds its own copy of the addition, unless the position only exists after analysis.
-    if (state.sourceGraph) try { state.sourceGraph = removeMove(state.sourceGraph, key, uci); } catch { /* not in the archive */ }
+    state.sourceGraph = state.sourceGraph?.without(key, uci);
     state.inspection = null;
     await commit();
     notify(`Removed ${san}.`);
@@ -951,9 +958,10 @@ async function importText(text, isBook = false, duringTask = false) {
     const before = state.sourceGraph || state.graph;
     const result = await importPgnGently(text, isBook ? undefined : before, { deduplicate: !isBook, signal, onProgress: (done, total) => updateProgress(`${done.toLocaleString()} of ${total.toLocaleString()} games read`) });
     if (result.games <= (isBook ? 0 : before.games)) { if (!isBook && !result.warnings?.length) { notify('No new games: duplicates skipped.'); return false; } throw new Error(`No valid new games found. ${result.warnings?.at(-1) || 'Check the PGN notation.'}`); }
-    if (isBook) state.book = result;
+    const archive = new Archive(result);
     let identity = '';
-    if (!isBook) { state.sourceGraph = result; state.graph = state.cards.length ? state.graph : result; identity = adoptIdentity(result); }
+    if (isBook) state.book = archive;
+    else { state.sourceGraph = archive; if (!state.cards.length) state.graph = archive; identity = adoptIdentity(archive); }
     state.draft = isBook ? state.draft : '';
     contextCache.clear(); state.revision++;
     await commit();
@@ -974,7 +982,7 @@ async function task(label, fn, failure = '') {
   state.busy = true; state.task = label; state.controller = new AbortController(); state.progress = null; state.error = ''; render();
   try { await fn(state.controller.signal); }
   catch (e) { notify(state.controller?.signal.aborted ? 'Cancelled. Nothing was lost; analysed positions are remembered.' : (failure && failure + ': ') + e.message, true); }
-  finally { state.engine?.close(); state.engine = null; state.busy = false; state.controller = null; state.revision++; refresh(); }
+  finally { state.engine?.close(); state.engine = null; state.busy = false; state.controller = null; state.revision++; settle(); refresh(); }
 }
 // Long-running jobs (archive import, analysis) run in the background: the user can keep
 // browsing and training existing cards while they work. Engine-based actions and anything
@@ -985,7 +993,7 @@ async function backgroundTask(label, fn) {
   const signal = state.backgroundController.signal;
   try { await fn(signal); return true; }
   catch (e) { notify(signal.aborted ? 'Cancelled. Everything processed so far is kept.' : e.message, true); return false; }
-  finally { state.engine?.close(); state.engine = null; state.background = false; state.backgroundController = null; state.task = ''; state.progress = null; state.revision++; refresh(); }
+  finally { state.engine?.close(); state.engine = null; state.background = false; state.backgroundController = null; state.task = ''; state.progress = null; state.revision++; settle(); refresh(); }
 }
 function paintTaskbar() {
   const bar = $('.taskbar');
@@ -1016,7 +1024,7 @@ async function grow() {
   if (!source.games) return;
   await backgroundTask('Forging your repertoire', async signal => {
     if (state.source === 'book' && !state.book) throw new Error('No book loaded. Import a book PGN in Settings or choose another opening reference.');
-    const e = await engine(signal);
+    const [e] = await Promise.all([engine(signal), state.source === 'book' && state.book.wake(signal)]);
     const settings = { ...state.settings }, ref = state.source;
     if (ref === 'none') settings.theoryPlies = 0;
     const cache = state.analysisCache, theoryCache = ref === 'book' || ref === 'none' ? {} : (state.theoryCache[ref] ||= {});
@@ -1024,7 +1032,12 @@ async function grow() {
     const checkpoint = checkpointer(15000);
     const result = await backsolve(source, { settings, signal, cache, theoryCache,
       onCacheChange: () => { cacheRevision++; },
-      evaluate: (fen, s) => { if (signal.aborted) throw new Error('Cancelled'); return e.evaluate(fen, s); },
+      evaluate: async (fen, s) => {
+        if (signal.aborted) throw new Error('Cancelled');
+        // Only the verdict is kept: the principal variations of every position would outweigh the repertoire.
+        const { bestMove, scoreCp, mate, depth, source } = await e.evaluate(fen, s);
+        return mate === undefined ? { bestMove, scoreCp, depth, source } : { bestMove, scoreCp, mate, depth, source };
+      },
       theory: ref === 'book' ? bookTheory : ref === 'none' ? undefined : fen => reference(fen, ref, signal),
       onProgress: p => { updateProgress(p); checkpoint(); } });
     const old = new Map(state.cards.map(c => [c.id, c]));
@@ -1055,8 +1068,7 @@ async function importRemote({ platform, username }, sync = false) {
   }
   if (occupied()) return notify('Finish the current task first.', true);
   state.archive = { history, minMoves, timeControls, from: dates[0], to: dates[1] };
-  const before = state.sourceGraph || state.graph;
-  const graph = forkGraph(before);
+  const archive = state.sourceGraph || new Archive(state.graph), had = archive.games;
   let added = 0, capacityStop = false, matched = 0;
   // Background import: publish each batch as it arrives so the user can browse the growing
   // repertoire and train existing cards while the rest of the history is still fetching.
@@ -1067,20 +1079,20 @@ async function importRemote({ platform, username }, sync = false) {
   let lastRender = 0;
   const checkpoint = checkpointer(4000);
   const publish = force => {
-    added = graph.games - before.games;
+    added = archive.games - had;
     state.profile = { platform, username, lastSync: Date.now() };
     if (!state.settings.username) state.settings = { ...state.settings, username };
-    if (added) { state.sourceGraph = graph; if (!state.cards.length) state.graph = graph; contextCache.clear(); }
+    if (added) { state.sourceGraph = archive; if (!state.cards.length) state.graph = archive; contextCache.clear(); }
     const now = Date.now();
     checkpoint(force);
     if (force || now - lastRender > 1000) { lastRender = now; state.revision++; refresh(); }
   };
   try {
     const result = await fetchGames(platform, username, { maxGames, minMoves, timeControls, since, until, signal,
-      onProgress: p => { matched = p.matched; updateProgress(`Scanned ${p.scanned} · ${p.matched} matching · ${graph.games - before.games} added`); },
+      onProgress: p => { matched = p.matched; updateProgress(`Scanned ${p.scanned} · ${p.matched} matching · ${archive.games - had} added`); },
       onBatch: async text => {
         signal.throwIfAborted();
-        const r = appendArchiveBatch(graph, text, { maxStoredPlies: Math.max(80, state.settings.maxPly) });
+        const r = await archive.append(text, { signal, maxStoredPlies: Math.max(80, state.settings.maxPly) });
         if (r.stopped) { capacityStop = true; throw new Error(r.reason); }
         publish(false);
         await new Promise(r2 => setTimeout(r2, 0));
@@ -1162,10 +1174,11 @@ const graphsOf = data => [...new Set([data.graph, data.sourceGraph, data.book].f
 function workspace(data, settings, deep = true) {
   if (!data.graph) throw new Error('Invalid repertoire graph.');
   if (!deep) for (const graph of graphsOf(data)) validateGraph(graph, { deep });
-  const cards = validateCards(data.cards || [], { deep }), source = data.sourceGraph || data.graph, profile = cleanProfile(data.profile), mistakes = cleanMistakes(data.mistakes, { deep });
+  const source = data.sourceGraph || data.graph, archive = new Archive(source), graph = data.graph === source ? archive : data.graph.nodes ? data.graph : new Archive(data.graph);
+  const cards = validateCards(data.cards || [], { deep }), profile = cleanProfile(data.profile), mistakes = cleanMistakes(data.mistakes, { deep });
   const merged = boundedSettings({ ...DEFAULTS, ...data.settings, ...settings });
   return { draft: typeof data.draft === 'string' ? data.draft : '', dismissed: cleanDismissals(data.dismissed), dismissedPositions: dismissalPositions(data, mistakes), archive: data.archive ? archiveOptions(data.archive) : null,
-    graph: data.graph, sourceGraph: source, cards, book: data.book || null, settings: profile && !merged.username ? { ...merged, username: profile.username } : merged,
+    graph, sourceGraph: archive, cards, book: data.book ? new Archive(data.book) : null, settings: profile && !merged.username ? { ...merged, username: profile.username } : merged,
     source: ['masters', 'lichess', 'book', 'none'].includes(data.source) ? data.source : 'masters', mistakes, profile, analysisCache: cleanCache(data.analysisCache),
     theoryCache: { masters: cleanTheory(data.theoryCache?.masters), lichess: cleanTheory(data.theoryCache?.lichess) }, reviewLog: cleanLog(data.reviewLog),
     grownAt: Number(data.grownAt) || 0, grownGames: Number.isInteger(data.grownGames) ? data.grownGames : cards.length ? source.games : 0,
@@ -1360,6 +1373,7 @@ function openKey(key) {
   Object.assign(state, { side: key.split(' ')[1], flipped: false, tree: 'all', path, inspection: null, view: 'repertoire' }); render();
 }
 async function backup() {
+  await Promise.all([state.sourceGraph?.wake(), state.book?.wake()]);
   state.backupAt = Date.now();
   download(`repertoire-forge-${dayKey()}.json`, JSON.stringify({ format: 'repertoire-forge', version: 1, createdAt: new Date().toISOString(), ...snapshot() }), 'application/json');
   $('.backup-nudge')?.remove();
@@ -1464,10 +1478,13 @@ async function init() {
   try { db = await openStore(); data = await stored(); }
   catch (e) { state.storageError = `Local storage unavailable: ${e.message}. Download backups before closing.`; }
   try {
-    if (data) { Object.assign(state, workspace(data, {}, false)); contextCache.clear(); if (data.split) written = fingerprints(); }
+    if (data) { Object.assign(state, workspace(data, {}, false)); contextCache.clear(); }
     const view = location.hash.slice(2);
     if (isPage(view)) state.view = view;
     render();
+    // Records of earlier versions, with every position written out, are replaced once the page is up.
+    if (data?.split && !data.sourceGraph?.nodes && !data.book?.nodes) written = fingerprints(); else if (data) setTimeout(save, 1000);
+    if (state.graph === state.sourceGraph) state.graph.wake();
   } catch (e) {
     if (!data) throw e;
     return recovery(`${e.message || e}`, data);

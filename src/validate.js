@@ -30,13 +30,16 @@ export async function validateGraphGently(g, onProgress) {
 export function validateGraph(g, { deep = true } = {}) { for (const done of graphChecks(g, deep)) void done; }
 /** Yields the fraction checked every few thousand positions. */
 function* graphChecks(g, deep) {
-  if (!g || g.version !== 1 || !g.nodes || !g.nodes[g.root] || !Number.isInteger(g.games) || g.games < 0) throw new Error('Invalid repertoire graph.');
-  const keys = Object.keys(g.nodes); if (keys.length > 200000) throw new Error('Backup exceeds the 200,000-position limit.');
+  // An archive is stored without positions: they follow from its lines.
+  const known = key => g.nodes ? g.nodes[key] : g.lines && typeof key === 'string';
+  if (!g || g.version !== 1 || !known(g.root) || !Number.isInteger(g.games) || g.games < 0) throw new Error('Invalid repertoire graph.');
+  const keys = Object.keys(g.nodes || {}); if (keys.length > 200000) throw new Error('Backup exceeds the 200,000-position limit.');
   if (g.lines !== undefined && (!Array.isArray(g.lines) || g.lines.length > 100000)) throw new Error('Invalid repertoire lines.');
   const texts = new Map(), shared = text => { const known = texts.get(text); if (known === undefined) texts.set(text, text); return known ?? text; };
   for (const line of g.lines || []) {
-    if (!line || !g.nodes[line.root || g.root] || !Array.isArray(line.moves) || line.moves.length > 2048) throw new Error('Invalid repertoire line.');
+    if (!line || !known(line.root || g.root) || !Array.isArray(line.moves) || line.moves.length > 2048) throw new Error('Invalid repertoire line.');
     for (let i = 0; i < line.moves.length; i++) if (!(line.moves[i] = sharedUci(line.moves[i]))) throw new Error('Invalid repertoire line.');
+    if (deep) { const position = new Position(line.fen ?? `${line.root || g.root} 0 1`); if (!g.nodes) for (const uci of line.moves) position.move(uci); }
     if (!Number.isInteger(line.mistakePly) || line.mistakePly < 0 || line.mistakePly >= line.moves.length) { delete line.mistakePly; delete line.mistakeBy; }
     if (line.mistakeBy !== undefined && !['you', 'opponent'].includes(line.mistakeBy)) delete line.mistakeBy;
     for (const k of ['opening', 'variation']) line[k] = typeof line[k] === 'string' ? line[k].slice(0,250) : '';
