@@ -33,15 +33,21 @@ function node(graph, fen, key = positionKey(fen)) {
 // Most positions have a single continuation. Pushing would reserve room for sixteen more in each.
 const append = (at, edge) => { at.edges = at.edges.length ? at.edges.concat(edge) : [edge]; return edge; };
 const edgeOf = (at, uci) => { for (const edge of at.edges) if (edge.uci === uci) return edge; };
-function connect(graph, position, token, count = 0, manual = false) {
-  const from = node(graph, position.fen()), { uci, san } = position.move(token), to = node(graph, position.fen());
+/** Where a position stands: {key, fen}. */
+const place = position => { const key = position.key(); return { key, fen: position.fen(key) }; };
+/** Play the next move and describe where it leads: {uci, san, key, fen}. */
+function step(position, move) { const { uci, san } = position.move(move), key = position.key(); return { uci, san, key, fen: position.fen(key) }; }
+/** Add the move that leads from one place to the next (see `step`). */
+function link(graph, at, { uci, san, key, fen }, count) {
+  const from = node(graph, at.fen, at.key), to = node(graph, fen, key);
   let edge = edgeOf(from, uci);
   if (!edge) edge = append(from, { uci, san, to: to.key, count });
   else edge.count += count;
-  if (manual) edge.manual = true;
   to.visits += count;
   return edge;
 }
+/** Add a move played by hand. */
+function connect(graph, position, uci) { const edge = link(graph, place(position), step(position, uci), 0); edge.manual = true; return edge; }
 const RESULTS = new Map([['1-0', 'white'], ['1/2-1/2', 'draws'], ['0-1', 'black']]);
 // Written out per outcome: an edge built from parts takes half as much memory again, and archives have 200,000.
 const FIRST_SEEN = {
@@ -63,8 +69,6 @@ function enter(graph, start, lines) {
     }
   }
 }
-/** Play the next move and describe where it leads: {uci, san, key, fen}. */
-function step(position, move) { const { uci, san } = position.move(move), key = position.key(); return { uci, san, key, fen: position.fen(key) }; }
 /**
  * The positions of imported games, built again from their lines alone. Yields after every game, so that a
  * large archive can be rebuilt in turns.
@@ -81,12 +85,12 @@ export function* positionsOf({ root, lines }) {
     const line = lines[i++], start = begin(line);
     if (line.manual) {
       // Played by hand: it only adds what no game has shown before.
-      for (const uci of line.moves) if (edgeOf(node(graph, start.fen()), uci)) start.advance(uci); else connect(graph, start, uci, 0, true);
+      for (const uci of line.moves) if (edgeOf(node(graph, start.fen()), uci)) start.advance(uci); else connect(graph, start, uci);
       continue;
     }
     const played = [replay(line)];
     while (line.game !== undefined && lines[i]?.game === line.game && !lines[i].manual) played.push(replay(lines[i++]));
-    enter(graph, { key: start.key(), fen: start.fen() }, played);
+    enter(graph, place(start), played);
   }
   if (!lines.length) node(graph, START);
   return graph.nodes;
@@ -101,7 +105,7 @@ function notation(token) {
 function readGame(tokens, headers) {
   const fen = headers.FEN || START, lines = [], stack = [];
   let position = new Position(fen), plies = [];
-  const start = { key: position.key(), fen: position.fen() };
+  const start = place(position);
   for (const token of tokens) {
     if (token === '(') {
       if (!plies.length) throw new Error('Variation without preceding move');
@@ -229,6 +233,8 @@ export function inspectPgn(text) {
   return { headers, plies: readGame(tokens, headers).lines[0]?.length ?? 0 };
 }
 
+/** Let taps and painting go first during long work. A timer would add 4 ms to every turn, and a second in a hidden tab. */
+export const pause = () => globalThis.scheduler?.yield ? scheduler.yield() : new Promise(resolve => setTimeout(resolve, 0));
 function abort(signal) {
   if (signal?.aborted) throw new DOMException('Backsolve cancelled', 'AbortError');
 }
@@ -323,9 +329,8 @@ export async function backsolve(input, { settings = {}, evaluate, theory, onProg
   const cache = new Map(), theoryCache = new Map(), positions = new Map(), mistakes = new Map();
   const stats = { analyzed: 0, reused: 0, theorySkipped: 0, skipped: 0, pending: 0, mistakes: 0, yourMistakes: 0, opponentMistakes: 0, punished: 0, missed: 0, lines: 0, cards: 0, truncated: 0 };
   let work = 0;
-  async function analyze(fen) {
+  async function analyze({ key, fen }) {
     abort(signal);
-    const key = positionKey(fen);
     if (!cache.has(key)) {
       const old = stored[key];
       let value;
@@ -345,16 +350,12 @@ export async function backsolve(input, { settings = {}, evaluate, theory, onProg
       }
     }
     const evaluation = cache.get(key);
-    node(output, fen).analysis = evaluation;
+    node(output, fen, key).analysis = evaluation;
     return evaluation;
   }
-  function position(fen) {
-    const key = positionKey(fen);
-    if (!positions.has(key)) positions.set(key, { key, fen, plays: new Map(), best: null, punish: false, seen: 0 });
-    return positions.get(key);
-  }
-  function record(fen, uci, ok, extra = {}) {
-    const p = position(fen), entry = p.plays.get(uci) || { uci, count: 0, ok: true };
+  const position = ({ key, fen }) => cached(positions, key, () => ({ key, fen, plays: new Map(), best: null, punish: false, seen: 0 }));
+  function record(at, uci, ok, extra = {}) {
+    const p = position(at), entry = p.plays.get(uci) || { uci, count: 0, ok: true };
     entry.count++; entry.ok &&= ok; Object.assign(entry, extra); p.plays.set(uci, entry); p.seen++;
   }
   for (const line of lines) {
@@ -362,66 +363,62 @@ export async function backsolve(input, { settings = {}, evaluate, theory, onProg
     const chess = new Position(line.fen || input.nodes[line.root || input.root].fen);
     const resultLine = {...line, moves:[]}, seen = new Set();
     for (const k of ['mistakePly', 'mistakeBy', 'mistakeLoss', 'punished', 'pending']) delete resultLine[k];
-    node(output, chess.fen()).visits++;
+    let at = place(chess);
+    node(output, at.fen, at.key).visits++;
     try { for (const uci of line.moves.slice(0,s.maxPly)) {
       abort(signal);
-      if (++work % 128 === 0) { await new Promise(resolve=>setTimeout(resolve,0)); abort(signal); }
-      const fen = chess.fen(), key = positionKey(fen), ply = resultLine.moves.length, turn = chess.turn();
+      if (++work % 128 === 0) { await pause(); abort(signal); }
+      const from = at, { key, fen } = at, ply = resultLine.moves.length, turn = chess.turn();
+      const play = () => { link(output, from, at = step(chess, uci), 1); return at.uci; };
       if (seen.has(key)) { stats.truncated++; break; }
       seen.add(key);
       const trained = allowedSide(line, turn, s);
       if (ply < s.skipPlies) {
-        resultLine.moves.push(connect(output, chess, uci, 1).uci); stats.skipped++;
-        if (trained) record(fen, uci, true);
+        resultLine.moves.push(play()); stats.skipped++;
+        if (trained) record(from, uci, true);
         continue;
       }
       let skip = false;
       if (theory && ply < s.theoryPlies) {
-        const tkey = key;
-        if (!theoryCache.has(tkey)) {
-          const data = storedTheory[tkey] || await interruptible(() => theory(fen), signal); abort(signal);
-          theoryCache.set(tkey, data);
-          if (storedTheory[tkey] !== data) {
-            storedTheory[tkey] = data;
+        if (!theoryCache.has(key)) {
+          const data = storedTheory[key] || await interruptible(() => theory(fen), signal); abort(signal);
+          theoryCache.set(key, data);
+          if (storedTheory[key] !== data) {
+            storedTheory[key] = data;
             onCacheChange?.();
           }
         }
-        const data = theoryCache.get(tkey);
+        const data = theoryCache.get(key);
         skip = theorySkip(data, uci, turn, s);
-        node(output, fen).theory = data;
+        node(output, fen, key).theory = data;
       }
-      const parent = skip ? null : await analyze(fen);
-      const edge = connect(output, chess, uci, 1);
-      if (skip) { resultLine.moves.push(edge.uci); stats.theorySkipped++; if (trained) record(fen, edge.uci, true, { theory: true }); continue; }
-      const child = await analyze(chess.fen());
-      resultLine.moves.push(edge.uci);
+      const parent = skip ? null : await analyze(from), played = play();
+      if (skip) { resultLine.moves.push(played); stats.theorySkipped++; if (trained) record(from, played, true, { theory: true }); continue; }
+      const child = await analyze(at);
+      resultLine.moves.push(played);
       const loss = score(parent) + score(child);
-      const mistake = edge.uci !== parent.bestMove && loss > s.mistakeCp;
-      if (trained) { const p = position(fen); p.best = parent.bestMove; record(fen, edge.uci, !mistake, mistake ? { loss } : {}); }
+      const mistake = played !== parent.bestMove && loss > s.mistakeCp;
+      if (trained) { position(from).best = parent.bestMove; record(from, played, !mistake, mistake ? { loss } : {}); }
       if (mistake) {
         stats.mistakes++;
         const you = isUserSide(line, turn, s) ?? trained;
         stats[you ? 'yourMistakes' : 'opponentMistakes']++;
         Object.assign(resultLine, { mistakePly: ply, mistakeBy: you ? 'you' : 'opponent', mistakeLoss: Math.round(Math.min(loss, 100000)) });
-        const id = key + ':' + edge.uci;
-        const m = mistakes.get(id) || { id, key, fen, uci: edge.uci, san: edge.san, best: parent.bestMove, bestSan: sanOf(fen, parent.bestMove), loss: Math.round(Math.min(loss, 100000)), by: you ? 'you' : 'opponent', count: 0, punished: 0, missed: 0, games: [] };
+        const id = key + ':' + played;
+        const m = mistakes.get(id) || { id, key, fen, uci: played, san: at.san, best: parent.bestMove, bestSan: sanOf(fen, parent.bestMove), loss: Math.round(Math.min(loss, 100000)), by: you ? 'you' : 'opponent', count: 0, punished: 0, missed: 0, games: [] };
         m.count++; if (line.gameId && m.games.length < 20) m.games.push(line.gameId);
         mistakes.set(id, m);
         if (child.bestMove && chess.hasMoves()) {
-          const replyFen = chess.fen(), replyTrained = allowedSide(line, chess.turn(), s);
-          m.reply ||= child.bestMove; m.replySan ||= sanOf(replyFen, child.bestMove);
-          const refutation = connect(output, chess, child.bestMove, 1);
-          refutation.refutation = true;
-          resultLine.moves.push(refutation.uci);
-          if (replyTrained) { const p = position(replyFen); p.best = child.bestMove; p.punish = p.punish || !you; p.seen++; }
+          const replyTrained = allowedSide(line, chess.turn(), s), reply = step(chess, child.bestMove);
+          m.reply ||= reply.uci; m.replySan ||= reply.san;
+          link(output, at, reply, 1).refutation = true;
+          resultLine.moves.push(reply.uci);
+          if (replyTrained) { const p = position(at); p.best = child.bestMove; p.punish = p.punish || !you; p.seen++; }
           // Did the player actually punish it? Judge the real reply against the best one.
           const actual = line.moves[ply + 1];
           if (!you && actual && replyTrained) {
-            let ok = actual === child.bestMove;
-            if (!ok) {
-              const board = new Position(replyFen);
-              try { board.move(actual); ok = score(child) + score(await analyze(board.fen())) <= s.mistakeCp; } catch { ok = false; }
-            }
+            const board = new Position(at.fen);
+            const ok = actual === child.bestMove || board.advance(actual) && score(child) + score(await analyze(place(board))) <= s.mistakeCp;
             m[ok ? 'punished' : 'missed']++; stats[ok ? 'punished' : 'missed']++;
             resultLine.punished = ok;
           }
@@ -497,7 +494,7 @@ const lineId = line => (line.root || '') + '|' + line.moves.join(' ');
 export function addMove(input, key, uci) {
   if (typeof uci !== 'string' || !/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(uci)) throw new Error('Manual move must be UCI');
   if (!input.nodes[key]) throw new Error('Unknown position');
-  const graph = forkGraph(input), edge = connect(graph, new Position(input.nodes[key].fen), uci, 0, true);
+  const graph = forkGraph(input), edge = connect(graph, new Position(input.nodes[key].fen), uci);
   const lines = sourceLines(input, 512), existing = new Set(lines.map(lineId)), additions = new Map();
   let reached = false;
   for (const line of lines) walkLine(input, line, (at, i) => {

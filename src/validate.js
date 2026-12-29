@@ -5,7 +5,7 @@
 // (`deep`, the default). The app's own storage was written from data that already passed that check,
 // so start-up only verifies its shape; replaying a large archive there kept the page blank for a
 // long time on every launch.
-import { DEFAULT_SETTINGS, positionKey, sanOf } from './core.js';
+import { DEFAULT_SETTINGS, positionKey, sanOf, pause } from './core.js';
 import { Position, spelled, unpackMoves } from './position.js';
 import { MAIA_RATING, maiaRatings } from './maia.js';
 import { cloudBase, DEFAULT_CLOUD_URL } from './cloud-client.js';
@@ -25,7 +25,7 @@ function sharedUci(text) {
 
 /** Deep validation in slices, so a large backup can be checked without freezing the page. */
 export async function validateGraphGently(g, onProgress) {
-  for (const done of graphChecks(g, true)) { onProgress?.(done); await new Promise(resolve => setTimeout(resolve, 0)); }
+  for (const done of graphChecks(g, true)) { onProgress?.(done); await pause(); }
 }
 export function validateGraph(g, { deep = true } = {}) { for (const done of graphChecks(g, deep)) void done; }
 /** Yields the fraction checked every few thousand positions. */

@@ -19,6 +19,9 @@
 - The positions still to analyse are counted in short turns: a large archive that was never analysed no longer holds up the start.
 - Dialogs are written when they open. Pressing `?` right after closing one works; Enter in the archive filters no longer reloads the page.
 - Analysis keeps the verdict of each position (best move, score, depth) and no longer its variations, which were dropped at the next start anyway.
+- **Long jobs no longer wait for timers.** Imports, analysis and backup checks work in short turns, and between two turns stood a timer: 4 ms in an open tab, a full second in a hidden one. They now yield to the browser itself, which still puts taps and painting first. With 2,500 games on a desktop, analysing again from the cache takes 0.45 s instead of 1.6 s, and an import that goes on in a hidden tab 1.1 s instead of 56 s.
+- Stockfish loads when the first position needs it, so an analysis that finds everything remembered starts at once. After a question under Look deeper it stays for half a minute: the next answer takes 0.07 s instead of 0.3 s and its scores are those of a freshly loaded engine. Leaving the app gives its memory back.
+- An analysis that pauses while it judges a reply to a mistake finishes that game on the next run; the reply used to count as missed.
 - The Anki export takes a third of the time (3,700 cards: 0.7 s instead of 1.9 s) and builds a database a quarter smaller: rows go in as one transaction, and the sort field holds the board's text, as Anki writes it, instead of a second copy of its HTML. Decks import and update as before.
 - Chess.com months are cut into games as they stream in, no longer put together letter by letter.
 - Adding a PGN to an archive changes a copy that shares every position it does not touch (`forkGraph` in `src/core.js`) instead of a full copy.

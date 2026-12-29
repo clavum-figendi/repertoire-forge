@@ -1,13 +1,13 @@
 import { indexGames, filterGames } from './game-search.js';
 import { Position, START, cached, packMoves } from './position.js';
-import { positionKey, sanOf, backsolve, reviewCard, addMove, removeMove } from './core.js';
+import { positionKey, sanOf, backsolve, reviewCard, addMove, removeMove, pause } from './core.js';
 import { consolidate, repertoirePgn } from './consolidate.js';
 import { createEngine, getTheory, fetchGames } from './services.js';
 import { exportAnki, exportCsv, download } from './export.js';
 import { startDrill, advanceDrill, drillChoices, chooseDrillReply } from './drill.js';
 import { helpMarkup, searchHelp } from './help.js';
 import { predictMaia, maiaRatings, models, modelFor, ratingLabel, MAIA_RUNTIME_BYTES, MAIA_RATING } from './maia.js';
-import { Archive, importPgnGently, pause } from './archive-workspace.js';
+import { Archive, importPgnGently } from './archive-workspace.js';
 import { cloudBase, cloudRequest, DEFAULT_CLOUD_URL } from './cloud-client.js';
 import { mountBoard, miniBoard } from './board.js';
 import { paint } from './dom.js';
@@ -298,8 +298,8 @@ function logo() {
 const taskBar = () => `<div class="taskbar" role="status">${taskStatus()}</div>`;
 function taskStatus() {
   const p = state.progress;
-  const text = typeof p === 'string' ? p : p ? `${p.lines ?? 0} lines · ${p.analyzed ?? 0} analysed${p.reused ? ` · ${p.reused} remembered` : ''} · ${p.yourMistakes ?? 0} of your mistakes · ${p.opponentMistakes ?? 0} opponent slips` : 'Starting…';
-  const total = state.progress?.totalLines, done = state.progress?.lines;
+  const text = p?.text || (p ? `${p.lines ?? 0} lines · ${p.analyzed ?? 0} analysed${p.reused ? ` · ${p.reused} remembered` : ''} · ${p.yourMistakes ?? 0} of your mistakes · ${p.opponentMistakes ?? 0} opponent slips` : 'Starting…');
+  const total = p?.totalLines, done = p?.lines;
   return `<span class="spinner" aria-hidden="true"></span><div><b>${esc(state.task || 'Working')}</b><span id="progress">${esc(text)}</span>${total ? `<i class="meter"><i style="width:${Math.min(100, (100 * done) / total).toFixed(1)}%"></i></i>` : ''}</div><button type="button" class="link danger" data-action="cancel">Cancel</button>`;
 }
 function notify(message, error = false) {
@@ -1056,9 +1056,9 @@ function adoptIdentity(graph) {
 async function task(label, fn, failure = '') {
   if (occupied()) return;
   state.busy = true; state.task = label; state.controller = new AbortController(); state.progress = null; state.error = ''; render();
-  try { await fn(state.controller.signal); }
-  catch (e) { notify(state.controller?.signal.aborted ? 'Cancelled. Nothing was lost; analysed positions are remembered.' : (failure && failure + ': ') + e.message, true); }
-  finally { state.engine?.close(); state.engine = null; state.busy = false; state.controller = null; state.revision++; settle(); refresh(); }
+  try { await fn(state.controller.signal); restEngine(); }
+  catch (e) { closeEngine(); notify(state.controller?.signal.aborted ? 'Cancelled. Nothing was lost; analysed positions are remembered.' : (failure && failure + ': ') + e.message, true); }
+  finally { state.busy = false; state.controller = null; state.revision++; settle(); refresh(); }
 }
 // Long-running jobs (archive import, analysis) run in the background: the user can keep
 // browsing and training existing cards while they work. Engine-based actions and anything
@@ -1069,7 +1069,7 @@ async function backgroundTask(label, fn) {
   const signal = state.backgroundController.signal;
   try { await fn(signal); return true; }
   catch (e) { notify(signal.aborted ? 'Cancelled. Everything processed so far is kept.' : e.message, true); return false; }
-  finally { state.engine?.close(); state.engine = null; state.background = false; state.backgroundController = null; state.task = ''; state.progress = null; state.revision++; settle(); refresh(); }
+  finally { closeEngine(); state.background = false; state.backgroundController = null; state.task = ''; state.progress = null; state.revision++; settle(); refresh(); }
 }
 function paintTaskbar() {
   const bar = $('.taskbar');
@@ -1080,16 +1080,23 @@ function paintTaskbar() {
 let progressFrame = 0;
 /** Progress can come in hundreds of steps a second; the bar shows one per frame. */
 function updateProgress(p) {
-  state.progress = typeof p === 'string' ? p : { ...state.progress, ...p };
+  state.progress = { ...state.progress, ...(typeof p === 'string' ? { text: p } : { text: '', ...p }) };
   progressFrame ||= requestAnimationFrame(() => { progressFrame = 0; paintTaskbar(); });
 }
+let engineRest = 0;
+/** Stockfish, loaded when the first position needs it. */
 async function engine(signal) {
+  clearTimeout(engineRest);
   if (state.engine) return state.engine;
   let listener;
   const cancelled = new Promise((_, reject) => { listener = () => reject(new DOMException('Cancelled', 'AbortError')); signal.addEventListener('abort', listener, { once: true }); });
   const loading = createEngine(m => { if (!signal.aborted) updateProgress(m); }).then(e => { if (signal.aborted) { e.close(); throw new DOMException('Cancelled', 'AbortError'); } state.engine = e; return e; });
   try { return await Promise.race([loading, cancelled]); } finally { signal.removeEventListener('abort', listener); }
 }
+function closeEngine() { clearTimeout(engineRest); state.engine?.close(); state.engine = null; }
+/** A loaded engine answers the next question much sooner. It stays for half a minute, as it holds 100 MB. */
+function restEngine() { clearTimeout(engineRest); engineRest = setTimeout(closeEngine, 30000); }
+document.addEventListener('visibilitychange', () => { if (document.hidden && !occupied()) closeEngine(); });
 function bookTheory(fen) {
   const node = state.book?.nodes[positionKey(fen)];
   const moves = (node?.edges || []).map(e => ({ ...e, white: e.white || 0, draws: e.draws || 0, black: e.black || 0 }));
@@ -1101,7 +1108,7 @@ async function grow() {
   if (!source.games) return;
   await backgroundTask('Forging your repertoire', async signal => {
     if (state.source === 'book' && !state.book) throw new Error('No book loaded. Import a book PGN in Settings or choose another opening reference.');
-    const [e] = await Promise.all([engine(signal), state.source === 'book' && state.book.wake(signal)]);
+    if (state.source === 'book') await state.book.wake(signal);
     const settings = { ...state.settings }, ref = state.source;
     if (ref === 'none') settings.theoryPlies = 0;
     const cache = state.analysisCache, theoryCache = ref === 'book' || ref === 'none' ? {} : (state.theoryCache[ref] ||= {});
@@ -1112,7 +1119,7 @@ async function grow() {
       evaluate: async (fen, s) => {
         if (signal.aborted) throw new Error('Cancelled');
         // Only the verdict is kept: the principal variations of every position would outweigh the repertoire.
-        const { bestMove, scoreCp, mate, depth, source } = await e.evaluate(fen, s);
+        const { bestMove, scoreCp, mate, depth, source } = await (await engine(signal)).evaluate(fen, s);
         return mate === undefined ? { bestMove, scoreCp, depth, source } : { bestMove, scoreCp, mate, depth, source };
       },
       theory: ref === 'book' ? bookTheory : ref === 'none' ? undefined : fen => reference(fen, ref, signal),
@@ -1150,7 +1157,7 @@ async function importRemote({ platform, username }, sync = false) {
   // Background import: publish each batch as it arrives so the user can browse the growing
   // repertoire and train existing cards while the rest of the history is still fetching.
   state.background = true; state.backgroundController = new AbortController();
-  state.task = sync ? 'Syncing new games' : `Importing ${username}`; state.progress = 'Starting…'; state.error = '';
+  state.task = sync ? 'Syncing new games' : `Importing ${username}`; state.progress = null; state.error = '';
   render();
   const signal = state.backgroundController.signal;
   let lastRender = 0;
@@ -1218,7 +1225,7 @@ async function inspect(kind) {
   const fen = currentFen(), key = currentKey();
   await task(kind === 'evaluate' ? 'Stockfish' : 'Opening database', async signal => {
     const result = { ...(state.inspection?.key === key ? state.inspection : { key }) };
-    if (kind === 'evaluate') { const e = await engine(signal); result.analysis = await e.evaluate(fen, {...state.settings, multiPV:3}); }
+    if (kind === 'evaluate') result.analysis = await (await engine(signal)).evaluate(fen, { ...state.settings, multiPV: 3, single: true });
     else if (state.source === 'book') { if (!state.book) throw new Error('Theory unavailable: no book loaded.'); const node = state.book.nodes[key]; result.theory = { userBook: true, total: node?.edges.reduce((s, e) => s + e.count, 0) || 0, moves: node?.edges || [] }; }
     else { if (state.source === 'none') throw new Error('No opening reference selected. Choose one in Settings.'); result.theory = await reference(fen, state.source, signal); }
     if (!signal.aborted) state.inspection = result;
@@ -1480,7 +1487,7 @@ async function runAction(action) {
       Object.assign(state, { undo: null, reviewId: u.card.id, answer: null, hint: false, view: 'train', trainMode: 'review' });
       await commit();
     },
-    sample: () => importText(SAMPLE), import: async () => { if (await importText($('#pgn').value) && state.autoAnalysePgn) await grow(); }, grow, cancel: () => { state.controller?.abort(); state.backgroundController?.abort(); state.engine?.close(); state.engine = null; updateProgress('Cancelling…'); },
+    sample: () => importText(SAMPLE), import: async () => { if (await importText($('#pgn').value) && state.autoAnalysePgn) await grow(); }, grow, cancel: () => { state.controller?.abort(); state.backgroundController?.abort(); closeEngine(); updateProgress('Cancelling…'); },
     sync: () => state.profile && importRemote(state.profile, true),
     'start-review': () => { Object.assign(state, { view: 'train', trainMode: 'review', trainFocus: 'all', cram: null, answer: null, reviewId: null, hint: false }); render(); },
     reveal: () => { const c = currentReview(); if (c) { state.reviewId = c.id; state.hint = false; state.answer = { uci: null, san: '', correct: false, revealed: true }; render(); } },

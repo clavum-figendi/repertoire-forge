@@ -56,6 +56,16 @@ test('queued searches are serial and cannot inherit another search rank', async 
   });
 });
 
+test('a question of its own is wiped from the engine once it is answered, so later scores do not depend on it', async t => {
+  const answer = ['info depth 8 score cp 40 pv e2e4', 'bestmove e2e4'];
+  await withEngine(t, [answer, answer], async (engine, worker) => {
+    await engine.evaluate(FEN);
+    assert.ok(!worker.commands.includes('ucinewgame'));
+    await engine.evaluate(FEN, { single: true });
+    assert.equal(worker.commands.at(-1), 'ucinewgame');
+  });
+});
+
 test('close cancels both active and queued searches without issuing another go', async t => {
   await withEngine(t, [], async (engine, worker) => {
     const first = engine.evaluate(FEN, {multiPV:5});

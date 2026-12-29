@@ -1,7 +1,6 @@
-import {importPgn, forkGraph, positionsOf, sourceLines, bringsGames} from './core.js';
+import {importPgn, forkGraph, positionsOf, sourceLines, bringsGames, pause} from './core.js';
 import {Position} from './position.js';
 
-export const pause = () => new Promise(resolve => setTimeout(resolve, 0));
 /**
  * The games of a workspace. Their positions follow from the lines, and only importing, backing up and
  * browsing games that were not analysed yet need them: `nodes` builds them when they are first read,

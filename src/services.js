@@ -59,6 +59,8 @@ export async function createEngine(onStatus = () => {}) {
         worker.postMessage('go depth ' + depth);
         try {
           const line = await done, info = current.lines.get(1);
+          // What an engine has searched colours its next scores a little. A question of its own leaves no trace.
+          if (settings.single) worker.postMessage('ucinewgame');
           if (!info) throw new Error('Stockfish returned no scored principal variation');
           const bestMove = line.split(/\s+/)[1];
           if (!position.moves(bestMove.slice(0,2)).some(m => m.from+m.to+(m.promotion || '') === bestMove)) throw new Error('Engine returned an illegal move');

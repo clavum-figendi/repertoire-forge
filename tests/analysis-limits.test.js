@@ -50,6 +50,16 @@ test('a spent analysis budget pauses the run instead of failing it, and the next
   assert.ok(done.graph.lines.every(l => l.moves.length === 6 && !l.pending));
 });
 
+test('a budget that runs out while a reply is judged leaves the game pending, not the reply "missed"', async () => {
+  const graph = importPgn(game('Me', 'A', '1. e4 f6 2. d4 e6'));
+  const bad = { [keyAfter('e4', 'f6')]: 150, [keyAfter('e4', 'f6', 'd4')]: -150 }, cache = {};
+  const run = budget => backsolve(graph, { settings: { username: 'Me' }, evaluate: evaluator(bad).evaluate, cache, budget });
+  const cut = await run(3);
+  assert.deepEqual([cut.stats.pending, cut.stats.punished, cut.stats.missed, cut.graph.lines[0].pending], [1, 0, 0, true]);
+  const done = await run(10);
+  assert.deepEqual([done.stats.pending, done.stats.punished, done.stats.missed, done.stats.analyzed], [0, 1, 0, 1]);
+});
+
 test('archives beyond the old 200,000-ply work limit are analysed', async () => {
   const one = game('Me', 'A', '1. Nf3 Nf6 2. Ng1 Ng8 3. Nf3 Nf6');
   const graph = importPgn(one);
