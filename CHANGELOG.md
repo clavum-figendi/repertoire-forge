@@ -19,6 +19,8 @@
 - The positions still to analyse are counted in short turns: a large archive that was never analysed no longer holds up the start.
 - Dialogs are written when they open. Pressing `?` right after closing one works; Enter in the archive filters no longer reloads the page.
 - Analysis keeps the verdict of each position (best move, score, depth) and no longer its variations, which were dropped at the next start anyway.
+- The Anki export takes a third of the time (3,700 cards: 0.7 s instead of 1.9 s) and builds a database a quarter smaller: rows go in as one transaction, and the sort field holds the board's text, as Anki writes it, instead of a second copy of its HTML. Decks import and update as before.
+- Chess.com months are cut into games as they stream in, no longer put together letter by letter.
 - Adding a PGN to an archive changes a copy that shares every position it does not touch (`forkGraph` in `src/core.js`) instead of a full copy.
 - A game whose FEN header is shortened, or names an en-passant square no pawn can use, starts from the right position in the explorer.
 

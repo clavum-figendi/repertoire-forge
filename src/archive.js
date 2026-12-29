@@ -68,8 +68,11 @@ async function* ndjson(url, signal) {
 // Only one game object is retained; JSON strings may span arbitrary network chunks.
 async function* monthlyGames(url, signal) {
   let prefix = '', record = '', tail = '', state = 'prefix', depth = 0, quoted = false, escaped = false, first = true;
+  const take = text => { record += text; if (record.length > RECORD_LIMIT) throw new Error('Archive game exceeds 2 MiB safety limit'); };
   for await (const chunk of chunks(url, signal, 'application/json')) {
-    for (const char of chunk) {
+    let from = 0; // where the current record goes on in this chunk
+    for (let i = 0; i < chunk.length; i++) {
+      const char = chunk[i];
       if (state === 'prefix') {
         prefix += char;
         if (prefix.length > 1024) throw new Error('Invalid monthly archive envelope');
@@ -85,10 +88,8 @@ async function* monthlyGames(url, signal) {
         if (char === ']' && (state === 'comma' || first)) { state = 'tail'; continue; }
         if (state === 'comma' && char === ',') { state = 'between'; continue; }
         if (state !== 'between' || char !== '{') throw new Error('Invalid monthly archive game list');
-        record = '{'; depth = 1; state = 'record'; first = false;
+        from = i; depth = 1; state = 'record'; first = false;
       } else {
-        record += char;
-        if (record.length > RECORD_LIMIT) throw new Error('Archive game exceeds 2 MiB safety limit');
         if (quoted) {
           if (escaped) escaped = false;
           else if (char === '\\') escaped = true;
@@ -96,9 +97,10 @@ async function* monthlyGames(url, signal) {
         } else if (char === '"') quoted = true;
         else if (char === '{' || char === '[') depth++;
         else if (char === '}' || char === ']') depth--;
-        if (depth === 0) { const game = parseRecord(record); record = ''; state = 'comma'; yield game; }
+        if (depth === 0) { take(chunk.slice(from, i + 1)); const game = parseRecord(record); record = ''; state = 'comma'; yield game; }
       }
     }
+    if (state === 'record') take(chunk.slice(from));
   }
   if (state !== 'tail' || !/^\s*}\s*$/.test(tail)) throw new Error('Truncated or invalid monthly archive');
 }
