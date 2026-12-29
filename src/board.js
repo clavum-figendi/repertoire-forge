@@ -28,24 +28,34 @@ function arrowSvg(arrows, flipped) {
  * Supports tap-to-move and drag-and-drop, legal-move dots and promotion choice.
  */
 export function mountBoard(root, options) {
-  let selected = null, drag = null;
-  const o = { interactive: false, flipped: false, arrows: [], marks: {}, ...options };
+  // `cursor` is the square the arrow keys moved to. `looks` holds what each square shows, so that a move
+  // redraws the two squares it touches and not the other 62.
+  let o, selected, cursor, drag = null;
+  root.innerHTML = `<div class="board-grid" role="grid" aria-label="Chess board">${'<button type="button"></button>'.repeat(64)}</div><svg class="board-arrows" viewBox="0 0 8 8" aria-hidden="true"></svg>`;
+  const [grid, svg] = root.children, squares = [...grid.children], looks = squares.map(() => ({}));
+  const change = (look, name, value, apply) => { if (look[name] !== value) apply(look[name] = value); };
+  const elementAt = square => root.querySelector(`[data-square="${square}"]`);
+  let arrows = '';
   function draw() {
-    const chess = new Position(o.fen);
-    const legal = selected ? chess.moves(selected) : [];
-    const ranks = o.flipped ? [1, 2, 3, 4, 5, 6, 7, 8] : [8, 7, 6, 5, 4, 3, 2, 1], files = o.flipped ? [...FILES].reverse() : [...FILES];
-    let html = '';
-    ranks.forEach((rank, ri) => files.forEach((file, fi) => {
-      const sq = file + rank, p = chess.get(sq), dark = (rank + FILES.indexOf(file)) % 2 === 1;
-      const target = legal.some(m => m.to === sq);
-      const check = p?.type === 'k' && p.color === chess.turn() && chess.isCheck();
-      const cls = ['sq', dark ? 'dark' : 'light', selected === sq && 'selected', target && 'target', p && 'occupied',
-        (o.last?.from === sq || o.last?.to === sq) && 'last', o.marks[sq] && 'mark-' + o.marks[sq], check && 'check'].filter(Boolean).join(' ');
-      html += `<button type="button" class="${cls}" data-square="${sq}" aria-label="${sq} ${p ? `${p.color === 'w' ? 'white' : 'black'} ${NAMES[p.type]}` : 'empty'}" tabindex="${sq === (selected || (o.flipped ? 'e7' : 'e2')) ? 0 : -1}">`
-        + (fi === 0 ? `<span class="coord rank">${rank}</span>` : '') + (ri === 7 ? `<span class="coord file">${file}</span>` : '')
-        + (p ? `<img src="${pieceSrc(p.color, p.type)}" alt="" draggable="false">` : '') + '</button>';
-    }));
-    root.innerHTML = `<div class="board-grid ${o.interactive ? 'interactive' : ''}" role="grid" aria-label="Chess board">${html}</div><svg class="board-arrows" viewBox="0 0 8 8" aria-hidden="true">${arrowSvg(o.arrows, o.flipped)}</svg>`;
+    const position = new Position(o.fen), turn = position.turn(), check = position.isCheck(), targets = new Set(selected ? position.moves(selected).map(m => m.to) : []);
+    const focus = selected || cursor || (o.flipped ? 'e7' : 'e2');
+    squares.forEach((el, i) => {
+      const column = i & 7, row = i >> 3, file = FILES[o.flipped ? 7 - column : column], rank = o.flipped ? row + 1 : 8 - row, sq = file + rank, p = position.get(sq), look = looks[i];
+      change(look, 'class', ['sq', (row + column) % 2 ? 'dark' : 'light', selected === sq && 'selected', targets.has(sq) && 'target', p && 'occupied', (o.last?.from === sq || o.last?.to === sq) && 'last',
+        o.marks[sq] && 'mark-' + o.marks[sq], check && p?.type === 'k' && p.color === turn && 'check', drag?.ghost && drag.from === sq && 'lifted'].filter(Boolean).join(' '), value => { el.className = value; });
+      change(look, 'name', `${sq} ${p ? `${p.color === 'w' ? 'white' : 'black'} ${NAMES[p.type]}` : 'empty'}`, value => { el.dataset.square = sq; el.setAttribute('aria-label', value); });
+      change(look, 'tab', sq === focus ? 0 : -1, value => { el.tabIndex = value; });
+      change(look, 'html', (column ? '' : `<span class="coord rank">${rank}</span>`) + (row < 7 ? '' : `<span class="coord file">${file}</span>`) + (p ? `<img src="${pieceSrc(p.color, p.type)}" alt="" draggable="false">` : ''), value => { el.innerHTML = value; });
+    });
+    grid.classList.toggle('interactive', o.interactive);
+    const lines = arrowSvg(o.arrows, o.flipped);
+    if (lines !== arrows) svg.innerHTML = arrows = lines;
+  }
+  function update(next) {
+    // A repaint of the same position, by work in the background for example, leaves a picked-up piece alone.
+    if (next.fen !== o?.fen || next.flipped !== o.flipped || !next.interactive) selected = cursor = null;
+    o = { interactive: false, flipped: false, arrows: [], marks: {}, ...next };
+    draw();
   }
   async function attempt(from, to) {
     const chess = new Position(o.fen);
@@ -66,7 +76,7 @@ export function mountBoard(root, options) {
     if (selected && selected !== square && await attempt(selected, square)) return;
     selected = movable(square) && selected !== square ? square : null;
     draw();
-    root.querySelector(`[data-square="${square}"]`)?.focus({ preventScroll: true });
+    elementAt(square)?.focus({ preventScroll: true });
   }
   root.onpointerdown = e => {
     const b = e.target.closest('[data-square]');
@@ -78,13 +88,12 @@ export function mountBoard(root, options) {
     if (!drag?.movable || drag.id !== e.pointerId) return;
     if (!drag.ghost && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 6) return;
     if (!drag.ghost) {
-      const p = new Position(o.fen).get(drag.from), from = root.querySelector(`[data-square="${drag.from}"]`);
-      selected = drag.from; draw();
+      const p = new Position(o.fen).get(drag.from);
       drag.ghost = document.createElement('img');
       drag.ghost.src = pieceSrc(p.color, p.type); drag.ghost.className = 'drag-ghost'; drag.ghost.alt = '';
-      drag.ghost.style.width = drag.ghost.style.height = from.getBoundingClientRect().width + 'px';
+      drag.ghost.style.width = drag.ghost.style.height = elementAt(drag.from).getBoundingClientRect().width + 'px';
       document.body.append(drag.ghost);
-      root.querySelector(`[data-square="${drag.from}"]`).classList.add('lifted');
+      selected = drag.from; draw();
     }
     drag.ghost.style.left = e.clientX + 'px'; drag.ghost.style.top = e.clientY + 'px';
   };
@@ -110,15 +119,11 @@ export function mountBoard(root, options) {
     const sign = o.flipped ? -1 : 1;
     const f = FILES.indexOf(b.dataset.square[0]) + delta[0] * sign, r = Number(b.dataset.square[1]) + delta[1] * sign;
     if (f < 0 || f > 7 || r < 1 || r > 8) return;
-    const next = root.querySelector(`[data-square="${FILES[f]}${r}"]`);
-    root.querySelectorAll('[data-square]').forEach(x => { x.tabIndex = -1; });
-    next.tabIndex = 0; next.focus();
+    cursor = FILES[f] + r; draw();
+    elementAt(cursor).focus();
   };
-  draw();
-  return {
-    update(next) { Object.assign(o, next); if ('fen' in next) selected = null; draw(); },
-    get fen() { return o.fen; },
-  };
+  update(options);
+  return { root, update };
 }
 
 function choosePromotion(color) {
@@ -137,13 +142,10 @@ function choosePromotion(color) {
 
 /** The pieces of a FEN, eighth rank first: {color, type} or null per square. */
 export const boardOf = fen => fen.slice(0, fen.indexOf(' ')).split('/').map(row => [...row].flatMap(c => c > '9' ? { color: c < 'a' ? 'w' : 'b', type: c.toLowerCase() } : Array(Number(c)).fill(null)));
+const DARK = Array.from({ length: 32 }, (_, i) => `M${2 * (i & 3) + (i >> 2 & 1 ^ 1)} ${i >> 2}h1v1h-1z`).join('');
 /** Static SVG thumbnail of a position (for lists). */
 export function miniBoard(fen, { flipped = false, arrows = [] } = {}) {
-  let cells = '';
-  boardOf(fen).forEach((row, r) => row.forEach((p, f) => {
-    const x = flipped ? 7 - f : f, y = flipped ? 7 - r : r;
-    cells += `<rect x="${x}" y="${y}" width="1" height="1" class="${(r + f) % 2 ? 'd' : 'l'}"/>`;
-    if (p) cells += `<image href="${pieceSrc(p.color, p.type)}" x="${x}" y="${y}" width="1" height="1"/>`;
-  }));
-  return `<svg class="mini-board" viewBox="0 0 8 8" role="img" aria-label="Position thumbnail">${cells}${arrowSvg(arrows, flipped)}</svg>`;
+  let pieces = '';
+  boardOf(fen).forEach((row, r) => row.forEach((p, f) => { if (p) pieces += `<image href="${pieceSrc(p.color, p.type)}" x="${flipped ? 7 - f : f}" y="${flipped ? 7 - r : r}" width="1" height="1"/>`; }));
+  return `<svg class="mini-board" viewBox="0 0 8 8" role="img" aria-label="Position thumbnail"><path class="l" d="M0 0h8v8H0z"/><path class="d" d="${DARK}"/>${pieces}${arrowSvg(arrows, flipped)}</svg>`;
 }

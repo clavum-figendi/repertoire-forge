@@ -6,7 +6,7 @@
 // new version. Everything else is cache-first. A response is never held back until it has been stored.
 const BASE = new URL('./', self.location.href);
 const PREFIX = `repertoire-forge:${BASE.pathname}:`;
-const CACHE = `${PREFIX}15`;
+const CACHE = `${PREFIX}16`;
 const localURL = path => new URL(path, BASE).href;
 const SHELL = [localURL('./'), localURL('index.html')];
 const STATIC = ['manifest.webmanifest', 'credits.html', 'engine/stockfish-17.1-lite-single-03e3232.js', 'engine/stockfish-17.1-lite-single-03e3232.wasm', 'vendor/sql-wasm.wasm', ...['w', 'b'].flatMap(c => [...'kqrbnp'].map(t => `pieces/${c}${t}.svg`))].map(localURL);

@@ -177,6 +177,9 @@ main.enter > :not(.taskbar) { animation: rise .16s ease-out; }
 .tabs em { font-style: normal; font-size: 12px; padding: 0 7px; border-radius: 99px; background: var(--line-2); }
 .leak-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
 .leak { display: grid; grid-template-columns: 96px 1fr auto; gap: 16px; align-items: center; padding: 12px; border: 1px solid var(--line); border-radius: var(--r); background: var(--surface); }
+/* Rows of long lists are laid out and painted when they come near the screen. --row is their measured height. */
+.leak-list:not(.compact) .leak { content-visibility: auto; contain-intrinsic-size: auto var(--row, 150px); }
+.game-list li { content-visibility: auto; contain-intrinsic-size: auto 59px; }
 .leak-list.compact .leak { grid-template-columns: 72px 1fr auto; padding: 8px 10px; background: var(--raise); }
 .leak-board { padding: 0; border: 0; background: none; border-radius: 6px; overflow: hidden; line-height: 0; }
 .mini-board { width: 100%; height: auto; display: block; border-radius: 6px; }
@@ -301,7 +304,7 @@ main.enter > :not(.taskbar) { animation: rise .16s ease-out; }
 @media (max-width: 850px) {
   .game-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .game-controls label:first-child { grid-column: 1 / -1; }
-  .game-list li { flex-wrap: wrap; gap: 8px; }
+  .game-list li { flex-wrap: wrap; gap: 8px; contain-intrinsic-size: auto 88px; }
   .game-list .players { flex-basis: calc(100% - 40px); }
 }
 #game-results { display: grid; gap: 10px; }

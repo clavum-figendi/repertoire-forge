@@ -36,27 +36,16 @@ export function helpMarkup() {
   </details>`;
 }
 
-export function bindHelp() {
-  const input = document.querySelector('#help-search');
-  const sections = [...document.querySelectorAll('.help-topics details')];
-  const update = () => {
-    const terms = input.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
-    let count = 0;
-    sections.forEach((section, i) => {
-      const text = section.textContent.toLowerCase();
-      section.hidden = !terms.every(term => text.includes(term));
-      section.open = !section.hidden && (terms.length > 0 || i === 0);
-      if (!section.hidden) count++;
-    });
-    document.querySelector('#help-status').textContent = !terms.length ? ''
-      : count ? `${count} matching topic${count === 1 ? '' : 's'}` : 'No matches. Try “import”, “Maia” or “review”.';
-  };
-  input.oninput = update;
-  // Help shares a dialog with Settings. Searching must never submit the form.
-  input.onkeydown = e => { if (e.key === 'Enter') e.preventDefault(); };
-  document.querySelector('#settings-form').onreset = () => {
-    input.value = '';
-    update();
-    input.closest('.help').open = false;
-  };
+/** Show the topics that contain every word typed; `input` is the search field. */
+export function searchHelp(input) {
+  const terms = input.value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  let count = 0;
+  document.querySelectorAll('.help-topics details').forEach((section, i) => {
+    const text = section.textContent.toLowerCase();
+    section.hidden = !terms.every(term => text.includes(term));
+    section.open = !section.hidden && (terms.length > 0 || i === 0);
+    if (!section.hidden) count++;
+  });
+  document.querySelector('#help-status').textContent = !terms.length ? ''
+    : count ? `${count} matching topic${count === 1 ? '' : 's'}` : 'No matches. Try “import”, “Maia” or “review”.';
 }

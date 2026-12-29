@@ -5,11 +5,12 @@ import { consolidate, repertoirePgn } from './consolidate.js';
 import { createEngine, getTheory, fetchGames } from './services.js';
 import { exportAnki, exportCsv, download } from './export.js';
 import { startDrill, advanceDrill, drillChoices, chooseDrillReply } from './drill.js';
-import { helpMarkup, bindHelp } from './help.js';
+import { helpMarkup, searchHelp } from './help.js';
 import { predictMaia, maiaRatings, models, modelFor, ratingLabel, MAIA_RUNTIME_BYTES, MAIA_RATING } from './maia.js';
 import { Archive, importPgnGently } from './archive-workspace.js';
 import { cloudBase, cloudRequest, DEFAULT_CLOUD_URL } from './cloud-client.js';
 import { mountBoard, miniBoard } from './board.js';
+import { paint } from './dom.js';
 import { wdlPercentages, variationText } from './analysis-display.js';
 import { cleanDismissals, recallCards, mistakePosition, positionAfter, buildContextIndex, selectMistakes, archiveOptions } from './repertoire-management.js';
 import { DEFAULTS, EXPORT_DEFAULTS, BOARD_THEMES, validateGraph, validateGraphGently, validateCards, cleanMistakes, cleanCache, cleanTheory, cleanLog, cleanExportOptions, boundedSettings, cleanProfile } from './validate.js';
@@ -43,7 +44,7 @@ const state = {
   background: false, backgroundController: null,
   cloudJob: null, maiaAllowed: new Set(), archive: null, autoAnalyseRemote: true, autoAnalysePgn: false,
 };
-let db, board = null, routed = false, stale = false, shown = '', noticeTimer, exported = null, branch = [];
+let db, board = null, routed = false, returning = false, stale = false, shown = '', noticeTimer, exported = null, branch = [];
 
 // ---------- persistence ----------
 const openStore = () => new Promise((resolve, reject) => { const req = indexedDB.open('repertoire-forge', 1); req.onupgradeneeded = () => req.result.createObjectStore('state'); req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
@@ -223,10 +224,14 @@ const VIEWS = [['home', 'Home'], ['repertoire', 'Repertoire'], ['leaks', 'Leaks'
 // Insights is reached from Home and shares its place in the navigation.
 const PAGES = [...VIEWS, ['insights', 'Insights']], isPage = view => PAGES.some(([id]) => id === view);
 
+/** Bring the page in line with the state. Whatever had the focus or was open is done with: the shortcuts work again. */
 function render() {
   stale = false;
-  const root = document.documentElement;
-  root.dataset.theme = state.settings.theme; root.dataset.board = state.settings.boardTheme;
+  const app = $('#app'), { dataset } = document.documentElement;
+  if (dataset.theme !== state.settings.theme) dataset.theme = state.settings.theme;
+  if (dataset.board !== state.settings.boardTheme) dataset.board = state.settings.boardTheme;
+  document.querySelectorAll('.sheet, .mini').forEach(dialog => dialog.remove());
+  if (app.contains(document.activeElement)) document.activeElement.blur();
   // Each section has an address: Back and Forward move between sections and a reload stays put.
   // (Embedded shells that refuse history changes simply keep one address.)
   if (location.hash !== '#/' + state.view) try { history[routed ? 'pushState' : 'replaceState'](null, '', '#/' + state.view); } catch { /* address unchanged */ }
@@ -234,7 +239,7 @@ function render() {
   document.title = `${PAGES.find(([id]) => id === state.view)[1]} · Repertoire Forge`;
   const at = state.view === 'insights' ? 'home' : state.view;
   const badge = { train: dueCards().length, leaks: state.mistakes.filter(m => m.by === 'you' && !state.dismissed.includes(m.id)).length };
-  $('#app').innerHTML = `
+  paint(app, `
   <div class="shell">
     <aside class="rail">
       <a class="brand" href="#/home" data-view="home" aria-label="Repertoire Forge home">${logo()}<span>Repertoire<br><b>Forge</b></span></a>
@@ -247,16 +252,15 @@ function render() {
         <button type="button" class="link reset-link" data-action="reset" ${occupied() ? 'disabled' : ''}>Reset workspace</button>
       </div>
     </aside>
-    <main id="main" data-page="${state.view}" class="${shown === state.view ? '' : 'enter'}">
+    <main id="main" data-key="${state.view}" data-page="${state.view}" class="${shown === state.view ? '' : 'enter'}">
       ${state.busy || state.background ? taskBar() : ''}
       ${({ home: viewHome, repertoire: viewRepertoire, leaks: viewLeaks, train: viewTrain, games: viewGames, insights: viewInsights })[state.view]()}
     </main>
-    <div id="notification" aria-live="polite"></div>
+    <div id="notification" aria-live="polite" data-live></div>
   </div>
-  <div class="drop-veil" hidden>${icon('upload', 'big')}<b>Drop PGN files to add their games</b><span>A Repertoire Forge backup (.json) is restored instead.</span></div>
-  ${dialogs()}`;
+  <div class="drop-veil" hidden>${icon('upload', 'big')}<b>Drop PGN files to add their games</b><span>A Repertoire Forge backup (.json) is restored instead.</span></div>`);
   shown = state.view;
-  renderNotice(); bind(); mountViewBoard();
+  renderNotice(); mountViewBoard(); markOutline(); fillLeaks();
 }
 const interacting = () => Boolean(document.querySelector('dialog[open]')) || /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || '');
 /** Repaint after background work, but never pull a dialog or a half-typed field from under the user. */
@@ -268,11 +272,12 @@ function refresh() {
 function logo() {
   return '<svg class="logo" viewBox="0 0 32 32" aria-hidden="true"><path d="M5 23h22l-2 4H7z" fill="var(--ink)"/><path d="M9 21c0-6 3-9 7-12 1.5-1.2 2-3 2-5 3 2 5 5 5 9 0 4-2 6-3 8z" fill="var(--steel)"/><circle cx="16.5" cy="11.5" r="1.3" fill="var(--paper)"/><path d="M23 6l3-2M25 9l3-1" stroke="var(--ember)" stroke-width="1.8" stroke-linecap="round"/></svg>';
 }
-function taskBar() {
+const taskBar = () => `<div class="taskbar" role="status">${taskStatus()}</div>`;
+function taskStatus() {
   const p = state.progress;
   const text = typeof p === 'string' ? p : p ? `${p.lines ?? 0} lines · ${p.analyzed ?? 0} analysed${p.reused ? ` · ${p.reused} remembered` : ''} · ${p.yourMistakes ?? 0} of your mistakes · ${p.opponentMistakes ?? 0} opponent slips` : 'Starting…';
   const total = state.progress?.totalLines, done = state.progress?.lines;
-  return `<div class="taskbar" role="status"><span class="spinner" aria-hidden="true"></span><div><b>${esc(state.task || 'Working')}</b><span id="progress">${esc(text)}</span>${total ? `<i class="meter"><i style="width:${Math.min(100, (100 * done) / total).toFixed(1)}%"></i></i>` : ''}</div><button type="button" class="link danger" data-action="cancel">Cancel</button></div>`;
+  return `<span class="spinner" aria-hidden="true"></span><div><b>${esc(state.task || 'Working')}</b><span id="progress">${esc(text)}</span>${total ? `<i class="meter"><i style="width:${Math.min(100, (100 * done) / total).toFixed(1)}%"></i></i>` : ''}</div><button type="button" class="link danger" data-action="cancel">Cancel</button>`;
 }
 function notify(message, error = false) {
   state.error = error ? message : ''; state.notice = error ? '' : message;
@@ -282,10 +287,9 @@ function notify(message, error = false) {
 }
 function renderNotice() {
   const el = $('#notification'); if (!el) return;
-  const error = [state.error, state.storageError].filter(Boolean).join(' ');
-  el.innerHTML = (state.updated ? `<div role="status" class="toast">${icon('bolt')}<span>A new version of Repertoire Forge is ready.</span><button type="button" class="link" id="reload-app">Reload</button></div>` : '') + (error ? `<div role="alert" class="toast error">${icon('info')}<span>${esc(error)}</span><button type="button" class="link" data-action="dismiss" aria-label="Dismiss">${icon('x')}</button></div>` : state.notice ? `<div role="status" class="toast">${icon('check')}<span>${esc(state.notice)}</span><button type="button" class="link" data-action="dismiss" aria-label="Dismiss">${icon('x')}</button></div>` : '');
-  el.querySelectorAll('[data-action="dismiss"]').forEach(b => { b.onclick = () => { state.error = ''; state.notice = ''; state.storageError = ''; renderNotice(); }; });
-  if ($('#reload-app')) $('#reload-app').onclick = () => location.reload();
+  const error = [state.error, state.storageError].filter(Boolean).join(' '), dismiss = `<button type="button" class="link" data-action="dismiss" aria-label="Dismiss">${icon('x')}</button>`;
+  paint(el, (state.updated ? `<div role="status" class="toast">${icon('bolt')}<span>A new version of Repertoire Forge is ready.</span><button type="button" class="link" data-action="reload">Reload</button></div>` : '')
+    + (error ? `<div role="alert" class="toast error">${icon('info')}<span>${esc(error)}</span>${dismiss}</div>` : state.notice ? `<div role="status" class="toast">${icon('check')}<span>${esc(state.notice)}</span>${dismiss}</div>` : ''));
 }
 
 // ---------- Home ----------
@@ -456,7 +460,7 @@ function leakRow(m) {
     thumb = miniBoard(after.fen(), { flipped: after.turn() === 'b', arrows: m.reply ? [{ from: m.reply.slice(0, 2), to: m.reply.slice(2, 4), kind: 'punish', weight: 0.9 }] : [] });
   }
   const gone = state.dismissed.includes(m.id), named = ctx && !ctx.opening.startsWith('Move prefix');
-  return `<li class="leak ${mine ? '' : 'slip'} ${gone ? 'dismissed' : ''}">
+  return `<li class="leak ${mine ? '' : 'slip'} ${gone ? 'dismissed' : ''}" data-key="${esc(m.id)}">
     <button type="button" class="leak-board" data-open-key="${esc(mine ? m.key : childKey(m))}" aria-label="Open position">${thumb}</button>
     <div class="leak-text">
       <p class="fine">${esc(named ? ctx.opening + (ctx.variation.startsWith('Move prefix') ? '' : ' · ' + ctx.variation) : ctx ? '' : 'Opening context unavailable')}</p>
@@ -489,11 +493,34 @@ function visibleMistakes() {
   const visible = state.mistakes.filter(m => state.showDismissed || !state.dismissed.includes(m.id));
   return [visible.filter(m => m.by === 'you'), visible.filter(m => m.by === 'opponent')];
 }
-/** The searchable, sortable part of the Leaks page; repainted alone while the user types in the search box. */
-function leakResults(mine, theirs) {
-  const list = selectMistakes(state.leaksTab === 'you' ? mine : theirs, contexts(), {sort:state.leakSort, search:state.leakSearch});
-  return list.length ? `<ul class="leak-list">${list.slice(0, state.leakLimit).map(leakRow).join('')}</ul><div class="row-between"><p class="fine">Showing ${Math.min(state.leakLimit,list.length)} of ${list.length}</p>${list.length > state.leakLimit ? '<button type="button" class="button" data-action="more-leaks">Show 100 more</button>' : ''}</div>`
+const selected = memo((mistakes, dismissed, tab, index, sort, search) => selectMistakes(visibleMistakes()[tab === 'you' ? 0 : 1], index, { sort, search }));
+const leakMatches = () => selected(state.mistakes, state.dismissed, state.leaksTab, contexts(), state.leakSort, state.leakSearch, state.showDismissed, state.dismissed.length);
+const leakCount = total => `<p class="fine">Showing ${Math.min(state.leakLimit, total)} of ${total}</p>${total > state.leakLimit ? '<button type="button" class="button" data-action="more-leaks">Show 100 more</button>' : ''}`;
+const leakList = () => $('#leak-results .leak-list'), leakRows = () => leakList()?.children.length ?? 0;
+const rowHeight = {};
+/**
+ * The searchable, sortable part of the Leaks page; repainted alone while the user types in the search box.
+ * It starts with the rows of one screen, or as many as were there; `fillLeaks` adds the others.
+ */
+function leakResults() {
+  const list = leakMatches(), rows = returning ? state.leakLimit : Math.min(state.leakLimit, Math.max(12, leakRows()));
+  return list.length ? `<ul class="leak-list" style="--row: ${rowHeight[state.leaksTab] ?? 150}px;">${list.slice(0, rows).map(leakRow).join('')}</ul><div class="row-between" id="leak-count">${leakCount(list.length)}</div>`
     : `<div class="empty">${icon('leaks', 'big')}<h2>${state.cards.length ? 'Nothing here' : 'No analysis yet'}</h2><p>${state.cards.length ? (state.leaksTab === 'you' ? 'No mistakes above your threshold. Raise the depth or lower the threshold in Settings to dig deeper.' : 'No opponent mistakes found yet.') : 'Analyse your games and every first mistake shows up here, most costly first.'}</p>${state.cards.length ? '' : `<button type="button" class="button primary" data-view="home">Go to Home</button>`}</div>`;
+}
+let filling = 0;
+/** Add rows in short turns behind the first screen, up to the limit. */
+function fillLeaks() {
+  clearTimeout(filling);
+  const rows = leakRows(), found = rows ? leakMatches().slice(0, state.leakLimit) : [];
+  if (rows >= found.length) return;
+  filling = setTimeout(() => {
+    const list = leakList();
+    if (leakRows() !== rows) return;
+    // The rows of a tab are equally high: with that known, going back finds the place that was left.
+    list.style.setProperty('--row', `${rowHeight[state.leaksTab] = list.firstElementChild.offsetHeight}px`);
+    list.insertAdjacentHTML('beforeend', found.slice(rows, rows + 8).map(leakRow).join(''));
+    fillLeaks();
+  });
 }
 function viewLeaks() {
   const [mine, theirs] = visibleMistakes();
@@ -507,7 +534,7 @@ function viewLeaks() {
       <button type="button" role="tab" data-leaks-tab="you" aria-selected="${state.leaksTab === 'you'}">Your mistakes <em>${mine.length}</em></button>
       <button type="button" role="tab" data-leaks-tab="opponent" aria-selected="${state.leaksTab === 'opponent'}">Opponents’ slips <em>${theirs.length}</em></button>
     </div>
-    <div id="leak-results">${leakResults(mine, theirs)}</div>
+    <div id="leak-results">${leakResults()}</div>
     ${orphans.length ? `<section class="card orphan-card"><h2>Dismissed positions no longer in your analysis</h2><p class="fine">Reinstating restores their recall cards to training.</p><ul class="leak-list">${orphans.map(orphanRow).join('')}</ul></section>` : ''}`;
 }
 
@@ -525,7 +552,7 @@ function viewRepertoire() {
       <button type="button" class="button" data-action="export-side" aria-label="Export">${icon('share')}<span>Export</span></button></div></header>
     <div class="studio">
       <section class="board-col">
-        <div id="board" class="board"></div>
+        <div id="board" class="board" data-live></div>
         <div class="board-bar">
           <div class="nav-buttons">${[['first', 'Start'], ['back', 'Back'], ['next', 'Forward'], ['last', 'End of line']].map(([a, l]) => `<button type="button" class="ghost-icon" data-action="${a}" aria-label="${l}" title="${l}">${icon(a)}</button>`).join('')}</div>
           <span class="turn" data-testid="position-label">${turn === 'w' ? 'White' : 'Black'} to move</span>
@@ -545,7 +572,7 @@ function viewRepertoire() {
     const tags = [e.refutation ? `<span class="tag good">${mine ? 'punishes' : 'refutes'}</span>` : '', m ? `<span class="tag bad">${m.by === 'you' ? 'your mistake' : 'mistake'} −${(Math.min(m.loss, 9999) / 100).toFixed(1)}</span>` : '', e.manual ? '<span class="tag">added</span>' : '', card?.uci === e.uci && mine ? `<span class="tag good">repertoire</span>` : ''].join('');
     return `<li><button type="button" data-to="${esc(e.to)}"><b>${esc(e.san)}</b><span class="freq"><i style="width:${(100 * e.count / total).toFixed(0)}%"></i></span><small>${e.count}×</small>${tags}</button>${e.manual ? `<button type="button" class="ghost-icon" data-remove-move="${esc(e.uci)}" aria-label="Remove ${esc(e.san)}" title="Remove this added move" ${occupied() ? 'disabled' : ''}>${icon('trash')}</button>` : ''}</li>`;
   }).join('')}</ul>` : `<p class="muted">${compact ? (ucis.length ? 'End of this branch.' : state.cards.length ? 'No correct lines for this colour yet.' : 'Analyse your games to build the consolidated tree.') : `${state.cards.length ? 'End of this line.' : 'Nothing analysed yet.'} Play a move on the board to add your own.`}</p>`}
-        ${compact ? `<p class="fine">${plural(stats.cut, 'game')} stopped before an opponent’s mistake. This view is read-only: switch to All lines to add moves, or export it as PGN.</p>${outlineMarkup()}` : ''}
+        ${compact ? `<p class="fine">${plural(stats.cut, 'game')} stopped before an opponent’s mistake. This view is read-only: switch to All lines to add moves, or export it as PGN.</p>${wholeTree() ? `<details class="outline" ${state.outline ? 'open' : ''}><summary>${icon('repertoire')}Whole tree</summary><div class="outline-body" data-live></div></details>` : ''}` : ''}
         <details class="deeper" ${state.inspection || state.task === 'Maia' && state.busy ? 'open' : ''}>
           <summary>${icon('search')}Look deeper</summary>
           <div class="deeper-actions"><button type="button" class="button small" data-action="evaluate" ${occupied() ? 'disabled' : ''}>Stockfish</button><button type="button" class="button small" data-action="theory" ${occupied() ? 'disabled' : ''}>Opening database</button><button type="button" class="button small" data-action="copy-fen">Copy FEN</button></div>
@@ -562,8 +589,7 @@ function viewRepertoire() {
  * The whole consolidated tree as move text: the main line runs on, each alternative opens an indented
  * variation. Every move is a button that jumps the board there. Very large trees are cut at `limit` moves.
  */
-function outlineMarkup(limit = 600) {
-  const graph = tree().graph, lines = sideLines(), current = (pathUcis() || []).join(' ');
+const outline = memo((graph, lines, side, fen, limit = 600) => {
   const top = new Map();
   for (const line of lines) { let at = top; for (const uci of line.moves) { if (!at.has(uci)) at.set(uci, new Map()); at = at.get(uci); } }
   let shown = 0;
@@ -571,15 +597,28 @@ function outlineMarkup(limit = 600) {
     let html = '';
     while (trie.size && shown < limit) {
       const [[uci, rest], ...others] = trie, node = graph.nodes[key];
-      const move = (u, lead) => { const edge = node.edges.find(e => e.uci === u), line = [...prefix, u].join(' '); shown++; return `<button type="button" class="${line === current ? 'current' : ''} ${white === (state.side === 'w') ? 'mine' : ''}" data-line="${line}">${white ? number + '.' : lead ? number + '…' : ''}${esc(edge.san)}</button>`; };
+      const move = (u, lead) => { shown++; return `<button type="button" class="${white === (side === 'w') ? 'mine' : ''}" data-line="${[...prefix, u].join(' ')}">${white ? number + '.' : lead ? number + '…' : ''}${esc(node.edges.find(e => e.uci === u).san)}</button>`; };
       html += move(uci, first);
       for (const [other, tail] of others) { const edge = node.edges.find(e => e.uci === other); html += `<div class="var">${move(other, true)}${walk(tail, edge.to, [...prefix, other], white ? number : number + 1, !white, false)}</div>`; }
       key = node.edges.find(e => e.uci === uci).to; prefix = [...prefix, uci]; first = others.length > 0; if (!white) number++; white = !white; trie = rest;
     }
     return html;
   };
-  const start = rootFen().split(' '), html = walk(top, graph.root, [], Number(start[5]) || 1, start[1] === 'w', true);
-  return html ? `<details class="outline" ${state.outline ? 'open' : ''}><summary>${icon('repertoire')}Whole tree</summary><div class="outline-body">${html}${shown >= limit ? `<p class="fine">Showing the first ${limit} moves. Export the PGN for the rest.</p>` : ''}</div></details>` : '';
+  const start = fen.split(' '), html = walk(top, graph.root, [], Number(start[5]) || 1, start[1] === 'w', true);
+  return html + (shown >= limit ? `<p class="fine">Showing the first ${limit} moves. Export the PGN for the rest.</p>` : '');
+});
+const wholeTree = () => outline(tree().graph, sideLines(), state.side, rootFen());
+/** The outline is written once per tree: a step only moves the mark, and scrolls the outline but never the page. */
+function markOutline() {
+  const body = $('.outline-body'); if (!body) return;
+  const html = wholeTree(), line = (pathUcis() || []).join(' ');
+  if (body.shows !== html) body.innerHTML = body.shows = html;
+  body.querySelector('.current')?.classList.remove('current');
+  const current = line && body.querySelector(`[data-line="${line}"]`);
+  if (!current) return;
+  current.classList.add('current');
+  const box = body.getBoundingClientRect(), at = current.getBoundingClientRect();
+  if (at.top < box.top || at.bottom > box.bottom) body.scrollTop += at.top - box.top - (box.height - at.height) / 2;
 }
 function yourMoveBlock(card) {
   const kind = card.kind || 'move';
@@ -674,7 +713,7 @@ function reviewMarkup() {
   const preview = a ? intervalPreview(c) : null;
   return `
     <div class="studio train">
-      <section class="board-col"><div id="board" class="board"></div>
+      <section class="board-col"><div id="board" class="board" data-live></div>
         <div class="progress-line"><div class="row-between"><span>${s.done} done · ${q.length} left</span>${undo}</div><i class="meter"><i style="width:${(100 * s.done / Math.max(1, s.done + q.length)).toFixed(0)}%"></i></i></div></section>
       <section class="panel">
         <div class="prompt kind-${kind}">
@@ -698,7 +737,7 @@ function drillMarkup() {
   const expected = d?.expected?.map(uci => sanOf(d.previousFen, uci)).join(', ');
   return `
     <div class="studio train">
-      <section class="board-col"><div id="board" class="board"></div></section>
+      <section class="board-col"><div id="board" class="board" data-live></div></section>
       <section class="panel">
         <div class="segmented" role="radiogroup" aria-label="Play as">${['w', 'b'].map(s => `<button type="button" role="radio" aria-checked="${state.drillSide === s}" data-drill-side="${s}"><img src="./pieces/${s}k.svg" alt="">${s === 'w' ? 'White' : 'Black'}</button>`).join('')}</div>
         ${state.cards.length ? `<div class="tree-switch"><div class="segmented" role="radiogroup" aria-label="Lines to play">${[['all', 'With mistakes'], ['consolidated', 'Correct lines only']].map(([k, l]) => `<button type="button" role="radio" aria-checked="${state.drillTree === k}" data-drill-tree="${k}">${l}</button>`).join('')}</div></div>` : ''}
@@ -715,7 +754,7 @@ function drillMarkup() {
 // ---------- Games ----------
 function gameRow({ g, line: pruned, color, outcome }) {
   const leak = pruned?.mistakePly !== undefined ? `<span class="tag ${pruned.mistakeBy === 'you' ? 'bad' : 'good'}">${pruned.mistakeBy === 'you' ? 'your slip' : 'their slip'} move ${Math.floor(pruned.mistakePly / 2) + 1}</span>` : '';
-  return `<li><span class="result ${outcome}">${outcome ? outcome[0].toUpperCase() : esc(g.result || '*')}</span><span class="players">${color ? `<img src="./pieces/${color}k.svg" alt="${color === 'w' ? 'White' : 'Black'}">` : ''}<span><b>${esc(g.white || '?')}</b> – <b>${esc(g.black || '?')}</b>${g.opening || g.eco || g.variation ? `<small>${esc([g.eco, g.opening, g.variation].filter(Boolean).join(' · '))}</small>` : ''}</span></span>${leak}${pruned ? `<button type="button" class="link" data-open-game="${g.game}">${pruned.mistakePly !== undefined ? 'see slip' : 'see line'}</button>` : ''}${g.gameId ? `<a href="${esc(g.gameId)}" target="_blank" rel="noopener" class="link">open</a>` : ''}</li>`;
+  return `<li data-key="${g.game}"><span class="result ${outcome}">${outcome ? outcome[0].toUpperCase() : esc(g.result || '*')}</span><span class="players">${color ? `<img src="./pieces/${color}k.svg" alt="${color === 'w' ? 'White' : 'Black'}">` : ''}<span><b>${esc(g.white || '?')}</b> – <b>${esc(g.black || '?')}</b>${g.opening || g.eco || g.variation ? `<small>${esc([g.eco, g.opening, g.variation].filter(Boolean).join(' · '))}</small>` : ''}</span></span>${leak}${pruned ? `<button type="button" class="link" data-open-game="${g.game}">${pruned.mistakePly !== undefined ? 'see slip' : 'see line'}</button>` : ''}${g.gameId ? `<a href="${esc(g.gameId)}" target="_blank" rel="noopener" class="link">open</a>` : ''}</li>`;
 }
 function gameControls() {
   const select = (key, label, options) => `<label>${label}<select id="${key}">${options.map(([value, name]) =>
@@ -725,7 +764,7 @@ function gameControls() {
     ${select('gameSide', 'Your side', [['', 'Any side'], ['w', 'White'], ['b', 'Black']])}
     ${select('gameResult', 'Result', [['', 'All results'], ['win', 'Wins'], ['draw', 'Draws'], ['loss', 'Losses']])}
     ${select('gameSlip', 'First mistake', [['', 'All games'], ['you', 'Your slip'], ['opponent', 'Their slip']])}
-    <button type="button" class="button small" id="clear-games">Clear filters</button>
+    <button type="button" class="button small" id="clear-games" data-action="clear-games">Clear filters</button>
   </div>`;
 }
 function gameCount(total) {
@@ -778,11 +817,18 @@ function viewGames() {
 }
 
 // ---------- dialogs ----------
-function dialogs() {
-  const s = state.settings, x = state.exportOptions;
+/** Dialogs are written when they open, so they always show the current state, and removed when they close. */
+function openDialog(html) {
+  document.querySelectorAll('dialog[open]').forEach(d => d.close());
+  document.body.insertAdjacentHTML('beforeend', html);
+  const dialog = document.body.lastElementChild;
+  dialog.showModal();
+  return dialog;
+}
+function settingsDialog() {
+  const s = state.settings;
   const num = (k, label, min, max, step, hint = '') => `<label>${label}<input name="${k}" type="number" min="${min}" max="${max}" step="${step}" value="${esc(s[k])}" required>${hint ? `<small>${hint}</small>` : ''}</label>`;
-  return `
-  <dialog id="settings-dialog" class="sheet" aria-label="Settings"><form id="settings-form" method="dialog">
+  return `<dialog id="settings-dialog" class="sheet" aria-label="Settings"><form id="settings-form" method="dialog">
     <header><h2>Settings</h2><button type="button" class="ghost-icon" data-action="close-dialog" aria-label="Close">${icon('x')}</button></header>
     <div class="sheet-body">
       ${helpMarkup()}
@@ -819,8 +865,11 @@ function dialogs() {
       <p class="fine"><a href="./credits.html" target="_blank" rel="noopener">Credits and licences</a> · Stockfish 17.1 runs on this device. Engine scores depend on depth; theory statistics are not proofs.</p>
     </div>
     <footer><button type="button" class="button" data-action="close-dialog">Cancel</button><button type="submit" class="button primary">Save</button></footer>
-  </form></dialog>
-  <dialog id="export-dialog" class="sheet" aria-label="Export"><form id="export-form" method="dialog">
+  </form></dialog>`;
+}
+function exportDialog() {
+  const x = state.exportOptions;
+  return `<dialog id="export-dialog" class="sheet" aria-label="Export"><form id="export-form" method="dialog">
     <header><h2>Export</h2><button type="button" class="ghost-icon" data-action="close-dialog" aria-label="Close">${icon('x')}</button></header>
     <div class="sheet-body">
       <section><h3>Repertoire as PGN</h3>
@@ -845,15 +894,17 @@ function dialogs() {
       </section>
       <p class="fine">For a complete copy of your games, repertoire and review progress, use Backup in Settings.</p>
     </div>
-  </form></dialog>
-  <dialog id="maia-dialog" class="mini" aria-label="Maia predictions"><h2 id="maia-title"></h2><p id="maia-size"></p><p>Predictions run on this device. Your position stays private. The model estimates what a player might choose, with no guarantee of playing strength.</p><div class="row end"><button type="button" class="button" data-action="close-dialog">Cancel</button><button type="button" class="button primary" data-action="load-maia">Load Maia</button></div></dialog>`;
+  </form></dialog>`;
+}
+function maiaDialog(rating) {
+  const version = modelFor(rating);
+  return `<dialog id="maia-dialog" class="mini" aria-label="Maia predictions"><h2>Load Maia-${version} · ${ratingLabel(rating)}?</h2><p>Up to ${Math.round((models[version].bytes + MAIA_RUNTIME_BYTES) / 1_000_000)} MB including the shared runtime. Your browser can reuse cached files.</p><p>Predictions run on this device. Your position stays private. The model estimates what a player might choose, with no guarantee of playing strength.</p><div class="row end"><button type="button" class="button" data-action="close-dialog">Cancel</button><button type="button" class="button primary" data-action="load-maia">Load Maia</button></div></dialog>`;
 }
 
 // ---------- board per view ----------
 function mountViewBoard() {
   const el = $('#board');
-  board = null;
-  if (!el) return;
+  if (!el) { board = null; return; }
   let options;
   if (state.view === 'repertoire') {
     const fen = currentFen(), turn = fen.split(' ')[1], card = cardFor(currentKey()), arrows = [];
@@ -877,7 +928,9 @@ function mountViewBoard() {
     const last = d?.moves.at(-1)?.uci;
     options = { fen, flipped: (d?.side || state.drillSide) === 'b', interactive: Boolean(d && !d.outcome && d.turn === d.side) && !occupied(), arrows, last: last ? { from: last.slice(0, 2), to: last.slice(2, 4) } : null, onMove: drillMove };
   }
-  if (options) board = mountBoard(el, options);
+  if (!options) board = null;
+  else if (board?.root === el) board.update(options);
+  else board = mountBoard(el, options);
 }
 
 // ---------- actions ----------
@@ -999,12 +1052,13 @@ function paintTaskbar() {
   const bar = $('.taskbar');
   if (!bar) return;
   if (!occupied()) return bar.remove();
-  bar.outerHTML = taskBar();
-  $('.taskbar [data-action="cancel"]').onclick = () => runAction('cancel');
+  paint(bar, taskStatus());
 }
+let progressFrame = 0;
+/** Progress can come in hundreds of steps a second; the bar shows one per frame. */
 function updateProgress(p) {
   state.progress = typeof p === 'string' ? p : { ...state.progress, ...p };
-  paintTaskbar();
+  progressFrame ||= requestAnimationFrame(() => { progressFrame = 0; paintTaskbar(); });
 }
 async function engine(signal) {
   if (state.engine) return state.engine;
@@ -1150,9 +1204,7 @@ async function inspect(kind) {
 function requestMaia() {
   const rating = maiaRating(), version = modelFor(rating);
   if (state.maiaAllowed.has(version)) return inspectMaia();
-  $('#maia-title').textContent = `Load Maia-${version} · ${ratingLabel(rating)}?`;
-  $('#maia-size').textContent = `Up to ${Math.round((models[version].bytes + MAIA_RUNTIME_BYTES) / 1_000_000)} MB including the shared runtime. Your browser can reuse cached files.`;
-  $('#maia-dialog').showModal();
+  openDialog(maiaDialog(rating));
 }
 async function inspectMaia() {
   const fen = currentFen(), key = currentKey();
@@ -1225,14 +1277,13 @@ function updateExport() {
   form.querySelectorAll('[data-action="export-pgn"],[data-action="export-copy"]').forEach(b => { b.disabled = !exported?.pgn; });
 }
 function openExport(side) {
-  document.querySelectorAll('dialog[open]').forEach(d => d.close());
-  if (stale) render();
-  if (side) { state.exportOptions = { ...state.exportOptions, side }; $('#export-form [name="side"]').value = side; }
+  if (side) state.exportOptions = { ...state.exportOptions, side };
   // Opened from a position in the explorer, the export can be narrowed to the lines running through it.
   branch = side && state.view === 'repertoire' ? pathUcis() || [] : [];
+  openDialog(exportDialog());
   const only = $('#export-branch'), sans = []; { const c = new Position(rootFen()); for (const u of branch) sans.push(c.move(u).san); }
-  only.hidden = !branch.length; only.querySelector('input').checked = false; only.querySelector('b').textContent = moveText(sans, rootFen());
-  $('#export-dialog').showModal(); updateExport();
+  only.hidden = !branch.length; only.querySelector('b').textContent = moveText(sans, rootFen());
+  updateExport();
 }
 async function copyText(text) {
   if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(text);
@@ -1246,10 +1297,7 @@ function openGame(game) {
   const line = indexedGames().analysed.get(game);
   if (!line) return;
   if ((line.root || state.graph.root) !== state.graph.root) return notify('That game starts from a different position.', true);
-  const me = you().toLowerCase(), path = []; let key = state.graph.root;
-  for (const uci of line.moves.slice(0, line.mistakePly ?? line.moves.length)) { const edge = state.graph.nodes[key]?.edges.find(e => e.uci === uci); if (!edge) break; path.push(key = edge.to); }
-  Object.assign(state, { side: line.black?.toLowerCase() === me ? 'b' : 'w', flipped: false, tree: 'all', path, inspection: null, view: 'repertoire' });
-  render();
+  go({ side: line.black?.toLowerCase() === you().toLowerCase() ? 'b' : 'w', flipped: false, tree: 'all', path: pathAlong(state.graph, line.moves.slice(0, line.mistakePly)), inspection: null, view: 'repertoire' });
 }
 
 async function addFiles(files, isBook = false) {
@@ -1260,99 +1308,68 @@ async function addFiles(files, isBook = false) {
   });
   if (added && !isBook && state.autoAnalysePgn) await grow();
 }
-function bind() {
-  bindHelp();
-  const rating = $('#maia-rating');
-  if (rating) rating.onchange = () => {
-    state.settings = { ...state.settings, maiaRating: Number(rating.value) };
-    const settingsSelect = $('[name="maiaRating"]');
-    for (const option of settingsSelect.options) option.defaultSelected = option.value === rating.value;
-    settingsSelect.value = rating.value;
-    if (state.inspection?.maia) {
-      delete state.inspection.maia;
-      $('#insight').innerHTML = insightMarkup();
-    }
+// ---------- events ----------
+// The page has one listener per kind of event, so a repaint has nothing to attach. A click does what the
+// data attribute of the element says; fields and forms are told apart by their id.
+const go = changes => { Object.assign(state, changes); render(); };
+const CLICKS = {
+  action: runAction,
+  view: view => { window.scrollTo?.(0, 0); go({ view, answer: null }); },
+  to: key => go({ path: [...state.path, key], inspection: null }),
+  crumb: depth => go({ path: state.path.slice(0, Number(depth)), inspection: null }),
+  line: line => go({ path: pathAlong(explored(), line.split(' ')), inspection: null }),
+  tree: tree => { Object.assign(state, { tree, inspection: null }); clampPath(); render(); },
+  side: side => go({ side, flipped: false, path: [], inspection: null }),
+  sideOpen: side => go({ side, flipped: false, path: [], inspection: null, view: 'repertoire' }),
+  removeMove: removeOwnMove,
+  leaksTab: leaksTab => go({ leaksTab, view: 'leaks' }),
+  dismissMistake: id => {
+    if (state.dismissed.includes(id)) return reinstate(id);
+    state.dismissed.push(id); state.dismissedPositions[id] = mistakePosition(state.mistakes.find(m => m.id === id));
+    Object.assign(state, { reviewId: null, answer: null }); return commit();
+  },
+  reinstateDismissed: reinstate,
+  train: trainMode => go({ trainMode, view: 'train', answer: null }),
+  focus: trainFocus => go({ trainFocus }),
+  grade,
+  drillSide: drillSide => go({ drillSide, drill: null }),
+  drillTree: drillTree => go({ drillTree, drill: null }),
+  openKey, openGame: game => openGame(Number(game)),
+  practice: id => {
+    const card = activeCards().find(c => c.id === id);
+    if (!card) return notify('That position is not in your training set (the other colour may be excluded in Settings).', true);
+    go({ view: 'train', trainMode: 'review', cram: null, reviewId: card.id, answer: null, hint: false });
+  },
+};
+const GAME_FILTERS = ['gameSide', 'gameResult', 'gameSlip'];
+const showGames = () => paint($('#game-results'), gamesMarkup());
+const CHANGES = {
+  'maia-rating': field => {
+    state.settings = { ...state.settings, maiaRating: Number(field.value) };
+    if (state.inspection?.maia) { delete state.inspection.maia; paint($('#insight'), insightMarkup()); }
     save();
-  };
-  if ($('#auto-analyse-remote')) $('#auto-analyse-remote').onchange = e => { state.autoAnalyseRemote=e.target.checked; };
-  if ($('#auto-analyse-pgn')) $('#auto-analyse-pgn').onchange = e => { state.autoAnalysePgn=e.target.checked; };
-  if ($('#leak-sort')) $('#leak-sort').onchange = e => { state.leakSort = e.target.value; state.leakLimit = 100; render(); };
-  if ($('#leak-search')) $('#leak-search').oninput = e => { state.leakSearch = e.target.value; state.leakLimit = 100; $('#leak-results').innerHTML = leakResults(...visibleMistakes()); bind(); };
-  if ($('#game-search')) {
-    const update = () => {
-      state.gameLimit = gameDefaults.gameLimit;
-      $('#game-results').innerHTML = gamesMarkup();
-    };
-    const keys = ['gameSide', 'gameResult', 'gameSlip'];
-    $('#game-search').oninput = e => { state.gameSearch = e.target.value; update(); };
-    for (const key of keys) $('#' + key).onchange = e => { state[key] = e.target.value; update(); };
-    $('#clear-games').onclick = () => {
-      Object.assign(state, gameDefaults);
-      for (const key of keys) $('#' + key).value = '';
-      $('#game-search').value = '';
-      $('#game-search').focus();
-      update();
-    };
-  }
-  // The game list repaints on its own while searching, so its buttons are handled where they bubble to.
-  if ($('#game-results')) $('#game-results').onclick = e => {
-    const open = e.target.closest('[data-open-game]');
-    if (open) openGame(Number(open.dataset.openGame));
-    else if (e.target.closest('[data-action="more-games"]')) {
-      const found = gameMatches(), start = $('.game-list').children.length;
-      state.gameLimit = start + 200;
-      $('.game-list').insertAdjacentHTML('beforeend', found.slice(start, state.gameLimit).map(gameRow).join(''));
-      $('#game-count').textContent = gameCount(found.length);
-      if (state.gameLimit >= found.length) e.target.closest('button').remove();
-    }
-  };
-  document.querySelectorAll('[data-line]').forEach(b => { b.onclick = () => {
-    const graph = explored(), path = []; let key = graph.root;
-    for (const uci of b.dataset.line.split(' ')) { const edge = graph.nodes[key]?.edges.find(e => e.uci === uci); if (!edge) break; path.push(key = edge.to); }
-    state.path = path; state.inspection = null; render();
-  }; });
-  const outline = $('.outline');
-  if (outline) { outline.ontoggle = () => { state.outline = outline.open; }; outline.querySelector('.current')?.scrollIntoView?.({ block: 'nearest' }); }
-  document.querySelectorAll('[data-drill-tree]').forEach(b => { b.onclick = () => { state.drillTree = b.dataset.drillTree; state.drill = null; render(); }; });
-  if ($('#train-focus')) $('#train-focus').onchange = e => { Object.assign(state, { trainFocus: e.target.value, reviewId: null, answer: null, hint: false }); render(); };
-  if ($('#export-form')) { $('#export-form').onchange = updateExport; $('#export-form').onsubmit = e => e.preventDefault(); }
-  document.querySelectorAll('[data-focus]').forEach(b => { b.onclick = () => { state.trainFocus = b.dataset.focus; render(); }; });
-  document.querySelectorAll('[data-tree]').forEach(b => { b.onclick = () => { state.tree = b.dataset.tree; state.inspection = null; clampPath(); render(); }; });
-  document.querySelectorAll('[data-remove-move]').forEach(b => { b.onclick = () => removeOwnMove(b.dataset.removeMove); });
-  if ($('#show-dismissed')) $('#show-dismissed').onchange = e => { state.showDismissed = e.target.checked; render(); };
-  document.querySelectorAll('[data-dismiss-mistake]').forEach(b => { b.onclick = async () => {
-    const id = b.dataset.dismissMistake, m = state.mistakes.find(m => m.id === id);
-    if (state.dismissed.includes(id)) { state.dismissed = state.dismissed.filter(x => x !== id); delete state.dismissedPositions[id]; }
-    else { state.dismissed.push(id); state.dismissedPositions[id] = mistakePosition(m); }
-    state.reviewId = null; state.answer = null; await commit();
-  }; });
-  document.querySelectorAll('[data-reinstate-dismissed]').forEach(b => { b.onclick = async () => {
-    const id = b.dataset.reinstateDismissed;
-    state.dismissed = state.dismissed.filter(x => x !== id); delete state.dismissedPositions[id];
-    state.reviewId = null; state.answer = null; await commit();
-  }; });
-  document.querySelectorAll('[data-view]').forEach(b => { b.onclick = e => { e.preventDefault(); state.view = b.dataset.view; state.answer = null; window.scrollTo?.(0, 0); render(); }; });
-  document.querySelectorAll('[data-action]').forEach(b => { if (!b.closest('#game-results')) b.onclick = () => runAction(b.dataset.action); });
-  document.querySelectorAll('[data-to]').forEach(b => { b.onclick = () => { state.path.push(b.dataset.to); state.inspection = null; render(); }; });
-  document.querySelectorAll('[data-crumb]').forEach(b => { b.onclick = () => { state.path = state.path.slice(0, Number(b.dataset.crumb)); state.inspection = null; render(); }; });
-  document.querySelectorAll('[data-side]').forEach(b => { b.onclick = () => { Object.assign(state, { side: b.dataset.side, flipped: false, path: [], inspection: null }); render(); }; });
-  document.querySelectorAll('[data-side-open]').forEach(b => { b.onclick = () => { Object.assign(state, { side: b.dataset.sideOpen, flipped: false, path: [], inspection: null, view: 'repertoire' }); render(); }; });
-  document.querySelectorAll('[data-leaks-tab]').forEach(b => { b.onclick = () => { state.leaksTab = b.dataset.leaksTab; state.view = 'leaks'; render(); }; });
-  document.querySelectorAll('[data-train]').forEach(b => { b.onclick = () => { state.trainMode = b.dataset.train; state.view = 'train'; state.answer = null; render(); }; });
-  document.querySelectorAll('[data-drill-side]').forEach(b => { b.onclick = () => { state.drillSide = b.dataset.drillSide; state.drill = null; render(); }; });
-  document.querySelectorAll('[data-grade]').forEach(b => { b.onclick = () => grade(b.dataset.grade); });
-  document.querySelectorAll('[data-open-key]').forEach(b => { b.onclick = () => openKey(b.dataset.openKey); });
-  document.querySelectorAll('[data-practice]').forEach(b => { b.onclick = () => { const card = activeCards().find(c => c.id === b.dataset.practice); if (!card) return notify('That position is not in your training set (the other colour may be excluded in Settings).', true); Object.assign(state, { view: 'train', trainMode: 'review', cram: null, reviewId: card.id, answer: null, hint: false }); render(); }; });
-  const connect = $('#connect-form');
-  if (connect) connect.onsubmit = e => { e.preventDefault(); const d = new FormData(connect); importRemote({ platform: d.get('platform'), username: String(d.get('username')).trim() }); };
-  if ($('#pgn')) $('#pgn').oninput = e => { state.draft = e.target.value; };
-  for (const [id, isBook] of [['pgn-file', false], ['book-file', true]]) if ($('#' + id)) $('#' + id).onchange = e => addFiles([...e.target.files], isBook);
-  if ($('#restore-file')) $('#restore-file').onchange = e => { if (e.target.files[0]) restore(e.target.files[0]); };
-  const sf = $('#settings-form');
-  if (sf) sf.onsubmit = async e => {
-    e.preventDefault();
+  },
+  'auto-analyse-remote': field => { state.autoAnalyseRemote = field.checked; },
+  'auto-analyse-pgn': field => { state.autoAnalysePgn = field.checked; },
+  'leak-sort': field => go({ leakSort: field.value, leakLimit: 100 }),
+  'show-dismissed': field => go({ showDismissed: field.checked }),
+  ...Object.fromEntries(GAME_FILTERS.map(id => [id, field => { Object.assign(state, { [id]: field.value, gameLimit: gameDefaults.gameLimit }); showGames(); }])),
+  'train-focus': field => go({ trainFocus: field.value, reviewId: null, answer: null, hint: false }),
+  'pgn-file': field => addFiles([...field.files]),
+  'book-file': field => addFiles([...field.files], true),
+  'restore-file': field => { if (field.files[0]) restore(field.files[0]); },
+};
+const INPUTS = {
+  'leak-search': field => { Object.assign(state, { leakSearch: field.value, leakLimit: 100 }); paint($('#leak-results'), leakResults()); fillLeaks(); },
+  'game-search': field => { Object.assign(state, { gameSearch: field.value, gameLimit: gameDefaults.gameLimit }); showGames(); },
+  pgn: field => { state.draft = field.value; },
+  'help-search': searchHelp,
+};
+const SUBMITS = {
+  'connect-form': form => { const d = new FormData(form); importRemote({ platform: d.get('platform'), username: String(d.get('username')).trim() }); },
+  'settings-form': async form => {
     try {
-      const values = Object.fromEntries(new FormData(sf));
+      const values = Object.fromEntries(new FormData(form));
       const before = state.settings, was = state.source;
       state.settings = boundedSettings({ ...values, skipPlies: 2 * Number(values.skipMoves), theme: values.theme || before.theme, boardTheme: values.boardTheme || before.boardTheme });
       if (before.maiaRating !== state.settings.maiaRating && state.inspection) delete state.inspection.maia;
@@ -1360,9 +1377,37 @@ function bind() {
       // The repertoire is cut by these: until the next analysis it still reflects the old values.
       const outdated = state.cards.length > 0 && (was !== state.source || ['username', 'trainSide', 'mistakeCp', 'depth', 'maxPly', 'skipPlies', 'theoryPlies', 'minTheoryGames', 'maxTheoryDrop'].some(k => before[k] !== state.settings[k]));
       state.reforge ||= outdated;
-      $('#settings-dialog').close(); await commit(); notify(outdated ? 'Settings saved. Analyse again on Home to apply them to your repertoire.' : 'Settings saved.');
+      await commit(); notify(outdated ? 'Settings saved. Analyse again on Home to apply them to your repertoire.' : 'Settings saved.');
     } catch (error) { notify(error.message, true); }
-  };
+  },
+};
+const CLICKABLE = Object.keys(CLICKS).map(name => `[data-${name.replace(/[A-Z]/g, c => '-' + c.toLowerCase())}]`).join();
+document.addEventListener('click', e => {
+  const el = e.target.closest?.(CLICKABLE);
+  if (el && !el.disabled) {
+    if (el.matches('a')) e.preventDefault();
+    for (const name of Object.keys(el.dataset)) CLICKS[name]?.(el.dataset[name]);
+  }
+  catchUp();
+});
+document.addEventListener('change', e => { if (e.target.form?.id === 'export-form') updateExport(); CHANGES[e.target.id]?.(e.target); });
+document.addEventListener('input', e => INPUTS[e.target.id]?.(e.target));
+document.addEventListener('submit', e => { e.preventDefault(); SUBMITS[e.target.id]?.(e.target); });
+// These two do not bubble. A dialog goes when it closes.
+document.addEventListener('toggle', e => { if (e.target.matches?.('.outline')) state.outline = e.target.open; }, true);
+document.addEventListener('close', e => { if (e.target.matches('.sheet, .mini')) e.target.remove(); catchUp(); }, true);
+/** Deferred repaints (see refresh) happen as soon as the user lets go: a dialog closes, or a click lands elsewhere. */
+function catchUp() { if (stale && !interacting()) render(); }
+
+/** Positions along a line, as far as the graph knows it. */
+function pathAlong(graph, ucis) {
+  const path = []; let key = graph.root;
+  for (const uci of ucis) { const edge = graph.nodes[key]?.edges.find(e => e.uci === uci); if (!edge) break; path.push(key = edge.to); }
+  return path;
+}
+function reinstate(id) {
+  state.dismissed = state.dismissed.filter(x => x !== id); delete state.dismissedPositions[id];
+  Object.assign(state, { reviewId: null, answer: null }); return commit();
 }
 function openKey(key) {
   const ctx = context(key);
@@ -1381,14 +1426,29 @@ async function backup() {
 }
 async function runAction(action) {
   const actions = {
-    'more-leaks': () => { state.leakLimit += 100; render(); },
-    settings: () => $('#settings-dialog').showModal(),
+    // Longer lists grow at the end: what is there already stays as it is.
+    'more-leaks': () => { state.leakLimit += 100; paint($('#leak-count'), leakCount(leakMatches().length)); fillLeaks(); },
+    'more-games': () => {
+      const found = gameMatches();
+      $('.game-list').insertAdjacentHTML('beforeend', found.slice(state.gameLimit, state.gameLimit += 200).map(gameRow).join(''));
+      $('#game-count').textContent = gameCount(found.length);
+      if (state.gameLimit >= found.length) $('[data-action="more-games"]').remove();
+    },
+    'clear-games': () => {
+      Object.assign(state, gameDefaults);
+      for (const id of GAME_FILTERS) $('#' + id).value = '';
+      $('#game-search').value = ''; $('#game-search').focus();
+      showGames();
+    },
+    dismiss: () => { Object.assign(state, { error: '', notice: '', storageError: '' }); renderNotice(); },
+    reload: () => location.reload(),
+    settings: () => openDialog(settingsDialog()),
     'close-dialog': () => document.querySelectorAll('dialog[open]').forEach(d => d.close()),
     'export-dialog': () => openExport(), 'export-side': () => openExport(state.side),
     'export-copy': async () => { await copyText(exported.pgn); $('#export-stats').textContent = 'PGN copied to the clipboard.'; },
     hint: () => { state.hint = true; render(); },
     cram: startCram, 'end-cram': () => { Object.assign(state, { cram: null, answer: null, hint: false, reviewId: null, session: { done: 0, right: 0 } }); render(); },
-    help: () => { const help = $('#settings-dialog .help'); $('#settings-dialog').showModal(); help.open = true; help.parentElement.scrollTop = 0; $('#help-search').focus({ preventScroll: true }); },
+    help: () => { const help = openDialog(settingsDialog()).querySelector('.help'); help.open = true; $('#help-search').focus({ preventScroll: true }); },
     'undo-grade': async () => {
       const u = state.undo; if (!u) return;
       state.cards = state.cards.map(c => c.id === u.card.id ? u.card : c); state.reviewLog.pop();
@@ -1408,7 +1468,7 @@ async function runAction(action) {
     last: () => { let e; const seen = new Set(state.path); while ((e = continuations()[0]) && !seen.has(e.to) && state.path.length < 200) { state.path.push(e.to); seen.add(e.to); } state.inspection = null; render(); },
     evaluate: () => inspect('evaluate'), theory: () => inspect('theory'),
     maia: requestMaia,
-    'load-maia': () => { $('#maia-dialog').close(); state.maiaAllowed.add(modelFor(maiaRating())); return inspectMaia(); },
+    'load-maia': () => { state.maiaAllowed.add(modelFor(maiaRating())); return inspectMaia(); },
     'copy-fen': async () => { await copyText(currentFen()); notify('FEN copied.'); },
     'resume-cloud': () => task('Cloud processing', signal => continueCloudJob(signal)),
     'delete-cloud': async () => { if (state.cloudJob) { const j = state.cloudJob; await cloudRequest(j.base, `/jobs/${j.id}`, { method: 'DELETE', token: j.token }); state.cloudJob = null; sessionStorage.removeItem('repertoire-cloud-job'); render(); } },
@@ -1419,12 +1479,14 @@ async function runAction(action) {
     reset: async () => {
       if (occupied() || !confirm('Reset local workspace? This deletes games, repertoire, username, profile, PGN draft, archive filters, dismissals and review progress. Engine settings, theme and reference book are kept. Download a backup first. Any cloud job stays on the server; delete it through Games → Filters and large archives → Delete cloud job.')) return;
       Object.assign(state, { graph: blankGraph(), sourceGraph: null, cards: [], mistakes: [], path: [], inspection: null, profile: null, draft: '', archive: null, dismissed: [], dismissedPositions: {}, showDismissed: false, leakSearch: '', leakSort: 'cost', leakLimit: 100, analysisCache: {}, theoryCache: {}, reviewLog: [], reviewId: null, answer: null, hint: false, undo: null, trainFocus: 'all', cram: null, session: {done:0,right:0}, drill: null, view: 'home', tree: 'all', flipped: false, ...gameDefaults, backupAt: 0, grownGames: 0, grownAt: 0, reforge: false, unfinished: 0, revision: state.revision + 1, settings: {...state.settings,username:''} });
-      contextCache.clear(); $('#settings-dialog')?.close(); await commit(); notify('Local workspace cleared. Engine settings, theme and book kept. Cloud jobs are unchanged; delete through Games.');
+      contextCache.clear(); await commit(); notify('Local workspace cleared. Engine settings, theme and book kept. Cloud jobs are unchanged; delete through Games.');
     },
   };
   try { await actions[action]?.(); } catch (e) { notify(e.message, true); }
 }
 document.addEventListener('keydown', e => {
+  // Help shares a dialog with Settings: searching must never submit the form.
+  if (e.key === 'Enter' && e.target.id === 'help-search') return e.preventDefault();
   if (e.ctrlKey || e.metaKey || e.altKey || ['INPUT', 'TEXTAREA', 'SELECT'].includes(e.target.tagName) || document.querySelector('dialog[open]') || e.target.closest?.('[data-square]') && e.key.startsWith('Arrow')) return;
   const key = e.key.length === 1 ? e.key.toLowerCase() : e.key, onControl = Boolean(e.target.closest?.('button, a, summary'));
   if (key === '/' && $('#game-search')) { e.preventDefault(); $('#game-search').focus(); $('#game-search').select(); return; }
@@ -1434,9 +1496,6 @@ document.addEventListener('keydown', e => {
   if (action) { e.preventDefault(); runAction(action); }
   else if (state.view === 'train' && state.trainMode === 'review' && state.answer && /^[1-4]$/.test(key)) grade((state.cram ? ['again', 'good', 'good', 'good'] : ['again', 'hard', 'good', 'easy'])[Number(key) - 1]);
 });
-// Deferred repaints (see refresh) happen as soon as the user lets go: a dialog closes, or a click lands elsewhere.
-document.addEventListener('close', e => { if (e.target.id === 'settings-dialog') $('#settings-form')?.reset(); if (stale && !interacting()) render(); }, true);
-document.addEventListener('click', () => { if (stale && !interacting()) render(); });
 // Files dropped anywhere on the page: PGNs are added, a backup is restored.
 let dragging = 0;
 const carriesFiles = e => [...(e.dataTransfer?.types || [])].includes('Files');
@@ -1452,7 +1511,7 @@ addEventListener('drop', e => {
   document.querySelectorAll('dialog[open]').forEach(d => d.close());
   if (saved) restore(saved); else addFiles(files.filter(f => /\.(pgn|txt)$/i.test(f.name) || f.type.startsWith('text/')));
 });
-addEventListener('popstate', () => { const view = location.hash.slice(2); if (view !== state.view && isPage(view)) { state.view = view; state.answer = null; render(); } });
+addEventListener('popstate', () => { const view = location.hash.slice(2); if (view !== state.view && isPage(view)) { state.view = view; state.answer = null; returning = true; render(); returning = false; } });
 
 /**
  * Shown instead of the app when the stored workspace cannot be read or drawn. The app does not start,
