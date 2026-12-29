@@ -2,6 +2,7 @@ import { test, expect } from '@playwright/test';
 import fs from 'node:fs/promises';
 import { Chess } from 'chess.js';
 import { importPgn, positionKey, DEFAULT_SETTINGS } from '../src/core.js';
+import { packMoves } from '../src/position.js';
 
 const at = (...moves) => { const c = new Chess(); for (const m of moves) c.move(m); return c.fen(); };
 const card = (moves, uci) => ({ id: positionKey(at(...moves)), fen: at(...moves), uci, san: '', source: 'your games', kind: 'move', seen: 1, due: 0, interval: 0, repetitions: 0, lapses: 0, ease: 2.5 });
@@ -28,7 +29,7 @@ test('the page shows a loading state at once, and an older single-record workspa
   const stored = await records(page);
   expect(stored.workspace.split).toBe(true); expect(stored.workspace.graph).toBeUndefined(); expect(stored.workspace.cards.length).toBe(2);
   expect(stored.graphs.graph.games).toBe(1); expect(Object.keys(stored.caches.analysisCache).length).toBe(1);
-  expect(stored.graphs.sourceGraph.lines[0].moves).toEqual(['e2e4', 'e7e5', 'g1f3', 'b8c6']); expect(stored.graphs.sourceGraph.nodes, 'positions follow from the moves').toBeUndefined();
+  expect(stored.graphs.sourceGraph.lines[0].moves).toBe(packMoves(['e2e4', 'e7e5', 'g1f3', 'b8c6'])); expect(stored.graphs.sourceGraph.nodes, 'positions follow from the moves').toBeUndefined();
   await page.reload(); await page.waitForFunction(() => window.__forgeReady);
   await page.locator('.nav [data-view="games"]').click();
   await expect(page.locator('.page-head .sub')).toContainText('1 imported');

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Chess } from 'chess.js';
-import { Position, START } from '../src/position.js';
+import { Position, START, packMoves, unpackMoves } from '../src/position.js';
 
 // chess.js is the reference: both play the same random games and must agree on every word.
 let seed = 20261229;
@@ -77,3 +77,10 @@ test('Position validates a FEN with the words of chess.js', () => {
   assert.ok(refused > 400);
 });
 const kingAtHome = (row, king) => row.replace(/\d/g, n => '.'.repeat(n))[4] === king;
+
+test('a stored move is one character and comes back as the shared spelling', () => {
+  const squares = [...'abcdefgh'].flatMap(file => [...'12345678'].map(rank => file + rank)), moves = squares.flatMap(from => squares.flatMap(to => ['', 'n', 'b', 'r', 'q'].map(promotion => from + to + promotion)));
+  assert.equal(packMoves(moves).length, moves.length);
+  assert.deepEqual(unpackMoves(packMoves(moves)), moves);
+  assert.deepEqual(unpackMoves(packMoves([])), []);
+});

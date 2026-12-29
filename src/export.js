@@ -1,5 +1,3 @@
-import initSqlJs from 'sql.js';
-import {zipSync,strToU8} from 'fflate';
 import {Position} from './position.js';
 import {boardOf} from './board.js';
 
@@ -13,6 +11,8 @@ export function exportCsv(cards) {
   const fields=['fen','san','uci','source'];return fields.join(',')+'\r\n'+cards.map(c=>fields.map(k=>cell(c[k])).join(',')).join('\r\n');
 }
 export async function exportAnki(cards) {
+  // SQLite and zip are a quarter of the app's code and only serve this export.
+  const {default:initSqlJs}=await import('sql.js'),{zipSync,strToU8}=await import('fflate');
   const options=typeof window==='undefined'?{}:{locateFile:file=>new URL((import.meta.env?.BASE_URL||'./')+'vendor/'+file,globalThis.location.href).href};
   const SQL=await initSqlJs(options);const db=new SQL.Database();
   const now=Date.now(), sec=Math.floor(now/1000), mid=1700000000001, did=1700000000002;

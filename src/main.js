@@ -1,5 +1,5 @@
 import { indexGames, filterGames } from './game-search.js';
-import { Position, START, cached } from './position.js';
+import { Position, START, cached, packMoves } from './position.js';
 import { positionKey, sanOf, backsolve, reviewCard, addMove, removeMove } from './core.js';
 import { consolidate, repertoirePgn } from './consolidate.js';
 import { createEngine, getTheory, fetchGames } from './services.js';
@@ -7,7 +7,7 @@ import { exportAnki, exportCsv, download } from './export.js';
 import { startDrill, advanceDrill, drillChoices, chooseDrillReply } from './drill.js';
 import { helpMarkup, searchHelp } from './help.js';
 import { predictMaia, maiaRatings, models, modelFor, ratingLabel, MAIA_RUNTIME_BYTES, MAIA_RATING } from './maia.js';
-import { Archive, importPgnGently } from './archive-workspace.js';
+import { Archive, importPgnGently, pause } from './archive-workspace.js';
 import { cloudBase, cloudRequest, DEFAULT_CLOUD_URL } from './cloud-client.js';
 import { mountBoard, miniBoard } from './board.js';
 import { paint } from './dom.js';
@@ -48,39 +48,50 @@ let db, board = null, routed = false, returning = false, stale = false, shown = 
 
 // ---------- persistence ----------
 const openStore = () => new Promise((resolve, reject) => { const req = indexedDB.open('repertoire-forge', 1); req.onupgradeneeded = () => req.result.createObjectStore('state'); req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
-function snapshot() {
-  return { draft: state.draft, graph: state.graph, sourceGraph: state.sourceGraph, cards: state.cards, mistakes: state.mistakes, book: state.book, settings: state.settings, source: state.source,
-    dismissed: state.dismissed, dismissedPositions: state.dismissedPositions, archive: state.archive, profile: state.profile, analysisCache: state.analysisCache, theoryCache: state.theoryCache, reviewLog: state.reviewLog.slice(-5000), grownAt: state.grownAt, grownGames: state.grownGames, exportOptions: state.exportOptions, backupAt: state.backupAt, unfinished: state.unfinished };
-}
+/** What an ordinary change can touch. The games and the look-ups are stored apart. */
+const everyday = () => ({ draft: state.draft, cards: state.cards, mistakes: state.mistakes, settings: state.settings, source: state.source, dismissed: state.dismissed, dismissedPositions: state.dismissedPositions, archive: state.archive, profile: state.profile,
+  reviewLog: state.reviewLog.slice(-5000), grownAt: state.grownAt, grownGames: state.grownGames, exportOptions: state.exportOptions, backupAt: state.backupAt, unfinished: state.unfinished });
+const snapshot = () => ({ ...everyday(), graph: state.graph, sourceGraph: state.sourceGraph, book: state.book, analysisCache: state.analysisCache, theoryCache: state.theoryCache });
 // The workspace is stored as three records so that everyday saves stay small: `workspace` (cards, review
 // log, settings: written on every change), `graphs` (the games and the repertoire) and `caches` (engine
 // and opening look-ups). The last two are rewritten only when their fingerprint changes; a fingerprint is
 // the objects' identity plus the sizes that grow when they are extended in place. Games and the reference
 // book are stored without their positions, which made up most of a workspace (see Archive).
-// Deeper analysis overwrites existing keys. Track writes without enumerating the cache on every grade.
-let cacheRevision = 0;
+let cacheRevision = 0; // goes up with every change to a look-up
 const fingerprints = () => ({
   graphs: [state.graph, state.sourceGraph, state.book, state.graph.games, state.graph.lines?.length, state.sourceGraph?.games, state.sourceGraph?.lines?.length],
-  caches: [state.analysisCache, state.theoryCache, cacheRevision],
+  caches: [cacheRevision],
 });
+/** Graphs in storage hold the moves of a line in one string. Two that are one stay one. */
+function packed(graphs) {
+  const seen = new Map();
+  return Object.fromEntries(Object.entries(graphs).map(([name, graph]) => [name, graph && cached(seen, graph, () => ({ ...graph, lines: graph.lines?.map(line => ({ ...line, moves: packMoves(line.moves) })) }))]));
+}
+/** Look-ups come out of storage when something reads them, which most sessions never do. */
+function readLater(name, read) {
+  Object.defineProperty(state, name, { configurable: true, enumerable: true, get: () => state[name] = read(),
+    set: value => { Object.defineProperty(state, name, { value, writable: true, configurable: true, enumerable: true }); } });
+}
 const unchanged = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
 let written = { graphs: [], caches: [] };
 /** The stored workspace, whichever layout it was written in (one record before 0.4, three since). */
 async function stored() {
   const store = db.transaction('state').objectStore('state');
-  const [light, graphs, caches] = await Promise.all(['workspace', 'graphs', 'caches'].map(key => new Promise((resolve, reject) => { const req = store.get(key); req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); })));
-  return light?.split ? { ...light, ...graphs, ...caches } : light;
+  // The result of a request takes shape when it is read, so the look-ups cost nothing until then.
+  const [main, graphs, caches] = await Promise.all(['workspace', 'graphs', 'caches'].map(key => new Promise((resolve, reject) => { const req = store.get(key); req.onsuccess = () => resolve(req); req.onerror = () => reject(req.error); })));
+  const data = main.result;
+  return data && { ...data, ...(data.split && graphs.result), lookUps: () => data.split ? caches.result || {} : data };
 }
 async function persist() {
   if (!db) throw new Error('IndexedDB is unavailable');
-  const { graph, sourceGraph, book, analysisCache, theoryCache, ...light } = snapshot(), marks = fingerprints(), before = written;
+  const marks = fingerprints(), before = written;
   // Claimed before the write completes, so saves that overlap do not each rewrite the heavy records.
   written = marks;
   await new Promise((resolve, reject) => {
     const tx = db.transaction('state', 'readwrite'), store = tx.objectStore('state');
-    store.put({ ...light, split: true }, 'workspace');
-    if (!unchanged(marks.graphs, before.graphs)) store.put({ graph, sourceGraph, book }, 'graphs');
-    if (!unchanged(marks.caches, before.caches)) store.put({ analysisCache, theoryCache }, 'caches');
+    store.put({ ...everyday(), split: true }, 'workspace');
+    if (!unchanged(marks.graphs, before.graphs)) store.put(packed({ graph: state.graph, sourceGraph: state.sourceGraph, book: state.book }), 'graphs');
+    if (!unchanged(marks.caches, before.caches)) store.put({ analysisCache: state.analysisCache, theoryCache: state.theoryCache }, 'caches');
     tx.oncomplete = resolve; tx.onerror = tx.onabort = () => { written = { graphs: [], caches: [] }; reject(tx.error); };
     // Sealed at once, not after a round trip to the page, so that leaving the app right away loses nothing.
     tx.commit?.();
@@ -163,22 +174,34 @@ function continuations() {
   return [...counts.values()].map(e => ({ ...e, san: node?.edges.find(x => x.uci === e.uci)?.san || sanOf(currentFen(), e.uci), to: node?.edges.find(x => x.uci === e.uci)?.to })).filter(e => e.to).sort((a, b) => b.count - a.count);
 }
 const plural = (n, word, many = word + 's') => `${n.toLocaleString('en')} ${n === 1 ? word : many}`;
-const counted = { by: [], keys: null, lines: 0 };
-/** Positions still to analyse in games added since the last analysis (0 when up to date). Lines are only ever appended, so during an import the count goes on where it stopped. */
-function estimatePositions() {
-  const { games, lines } = state.sourceGraph || state.graph, { grownGames, analysisCache } = state, { maxPly, skipPlies } = state.settings;
-  const by = games > grownGames ? [lines, grownGames, maxPly, skipPlies, analysisCache, cacheRevision] : [];
-  if (!unchanged(by, counted.by)) Object.assign(counted, { by, keys: new Set(), lines: 0 });
-  for (; by.length && counted.lines < lines.length && counted.keys.size <= 100000; counted.lines++) {
-    const line = lines[counted.lines];
+let count = { by: [] };
+/** Count on for a few milliseconds; true when every new game has been read. */
+function countOn(mine) {
+  const [lines, grownGames, maxPly, skipPlies] = mine.by;
+  for (const until = performance.now() + 10; mine.read < lines.length && mine.keys.size <= 100000; mine.read++) {
+    if (performance.now() > until) return false;
+    const line = lines[mine.read];
     if (line.game < grownGames) continue;
     const position = new Position(line.fen);
     for (let ply = 0; ply < Math.min(line.moves.length, maxPly); ply++) {
-      if (ply >= skipPlies) { const key = position.key(); if (!analysisCache[key]) counted.keys.add(key); }
+      if (ply >= skipPlies) { const key = position.key(); if (!state.analysisCache[key]) mine.keys.add(key); }
       if (!position.advance(line.moves[ply])) break;
     }
   }
-  return counted.keys?.size ?? 0;
+  return true;
+}
+/**
+ * Positions still to analyse in games added since the last analysis. A large archive is counted in turns:
+ * the answer is undefined until the page is repainted with it. Lines are only ever appended, so during an
+ * import the count goes on where it stopped.
+ */
+function estimatePositions() {
+  const { games, lines } = state.sourceGraph || state.graph, by = [lines, state.grownGames, state.settings.maxPly, state.settings.skipPlies, cacheRevision];
+  if (games <= state.grownGames) { count = { by: [] }; return 0; }
+  if (!unchanged(by, count.by)) count = { by, keys: new Set(), read: 0 };
+  const mine = count;
+  if (countOn(mine)) return mine.keys.size;
+  mine.turns ??= (async () => { do await pause(); while (mine === count && !countOn(mine)); mine.turns = null; if (mine === count) refresh(); })();
 }
 const movePairs = new Map();
 // A PGN without opening tags still groups usefully by its first move pair.
@@ -317,7 +340,7 @@ function viewHome() {
   const q = dueCards(), cov = coverage(state.cards), top = state.mistakes.filter(m => m.by === 'you' && !state.dismissed.includes(m.id)).slice(0, 3), slips = state.mistakes.filter(m => m.by === 'opponent');
   const source = state.sourceGraph || state.graph, played = openings(source, source.games, state.graph, you()), summary = reviewSummary(state.reviewLog, state.cards), busiest = Math.max(1, ...summary.days.map(d => d.count));
   const days = streak(state.reviewLog), unsaved = state.cards.length && Date.now() - (state.backupAt || state.grownAt) > 14 * 86400000;
-  const pending = estimatePositions();
+  const pending = estimatePositions(), counting = pending === undefined, fresh = counting || pending > 0;
   const missed = slips.reduce((n, m) => n + m.missed, 0), punished = slips.reduce((n, m) => n + m.punished, 0);
   return `
     <header class="page-head">
@@ -326,10 +349,10 @@ function viewHome() {
       ${state.profile ? `<button type="button" class="button" data-action="sync" ${occupied() ? 'disabled' : ''}>${icon('sync')}Sync new games</button>` : ''}
     </header>
     <div class="home-grid">
-      ${!state.cards.length || pending || state.reforge || state.unfinished ? `<section class="card grow">
+      ${!state.cards.length || fresh || state.reforge || state.unfinished ? `<section class="card grow">
         <div>${icon('flame', 'big')}</div>
-        <div><h2>${state.unfinished ? 'Analysis paused' : pending && state.cards.length ? 'New games to forge' : state.cards.length ? 'Repertoire out of date' : 'Forge your repertoire'}</h2><p>${state.unfinished ? `${plural(state.unfinished, 'game')} still to finish. Everything analysed so far is kept, so continuing picks up where it stopped.` : pending ? `${pending > 100000 ? 'More than 100,000 positions' : `About ${pending.toLocaleString()} position${pending === 1 ? '' : 's'}`} to analyse${state.cards.length ? ' from your latest games' : ''}. You can keep using the app while it runs.` : state.reforge ? 'Your settings or lines changed since the last analysis. Positions already analysed are reused, so this is quick.' : 'Everything is analysed.'}</p></div>
-        <button type="button" class="button primary" data-action="grow" ${occupied() || !(pending || state.reforge || state.unfinished) ? 'disabled' : ''}>${icon('bolt')}${state.unfinished ? 'Continue' : pending && state.cards.length ? 'Analyse new games' : state.cards.length ? 'Analyse again' : 'Start'}</button></section>` : ''}
+        <div><h2>${state.unfinished ? 'Analysis paused' : fresh && state.cards.length ? 'New games to forge' : state.cards.length ? 'Repertoire out of date' : 'Forge your repertoire'}</h2><p>${state.unfinished ? `${plural(state.unfinished, 'game')} still to finish. Everything analysed so far is kept, so continuing picks up where it stopped.` : fresh ? `${counting ? 'Counting the positions' : pending > 100000 ? 'More than 100,000 positions' : `About ${pending.toLocaleString()} position${pending === 1 ? '' : 's'}`} to analyse${state.cards.length ? ' from your latest games' : ''}. You can keep using the app while it runs.` : state.reforge ? 'Your settings or lines changed since the last analysis. Positions already analysed are reused, so this is quick.' : 'Everything is analysed.'}</p></div>
+        <button type="button" class="button primary" data-action="grow" ${occupied() || !(fresh || state.reforge || state.unfinished) ? 'disabled' : ''}>${icon('bolt')}${state.unfinished ? 'Continue' : fresh && state.cards.length ? 'Analyse new games' : state.cards.length ? 'Analyse again' : 'Start'}</button></section>` : ''}
       <section class="card train-cta ${q.length ? '' : 'calm'}">
         <h2>${q.length ? `${q.length} position${q.length === 1 ? '' : 's'} to train` : state.cards.length ? 'All caught up' : 'Training starts after analysis'}</h2>
         <p>${q.length ? `${plural(q.filter(c => c.kind === 'fix').length, 'fix', 'fixes')} · ${plural(q.filter(c => c.kind === 'punish').length, 'punishment')} · ${plural(q.filter(c => c.kind === 'move' || !c.kind).length, 'line move')}` : state.cards.length ? `Next review ${esc(nextDue())}.` : 'Your mistakes become your first lessons.'}</p>
@@ -1149,7 +1172,7 @@ async function importRemote({ platform, username }, sync = false) {
         const r = await archive.append(text, { signal, maxStoredPlies: Math.max(80, state.settings.maxPly) });
         if (r.stopped) { capacityStop = true; throw new Error(r.reason); }
         publish(false);
-        await new Promise(r2 => setTimeout(r2, 0));
+        await pause();
       } });
     matched = result.matched;
     publish(true);
@@ -1217,7 +1240,8 @@ async function inspectMaia() {
     state.inspection = { ...previous, key, maia, maiaRating: rating };
   });
 }
-/** Validate and sanitise a stored or restored workspace; returns the state it describes without applying it. */
+const LOOKUPS = { analysisCache: data => cleanCache(data.analysisCache), theoryCache: data => ({ masters: cleanTheory(data.theoryCache?.masters), lichess: cleanTheory(data.theoryCache?.lichess) }) };
+/** Validate and sanitise a stored or restored workspace; returns the state it describes, but for the look-ups, without applying it. */
 const graphsOf = data => [...new Set([data.graph, data.sourceGraph, data.book].filter(Boolean))];
 /**
  * `deep` replays every stored move and is meant for files from outside; the app's own storage is only
@@ -1231,8 +1255,7 @@ function workspace(data, settings, deep = true) {
   const merged = boundedSettings({ ...DEFAULTS, ...data.settings, ...settings });
   return { draft: typeof data.draft === 'string' ? data.draft : '', dismissed: cleanDismissals(data.dismissed), dismissedPositions: dismissalPositions(data, mistakes), archive: data.archive ? archiveOptions(data.archive) : null,
     graph, sourceGraph: archive, cards, book: data.book ? new Archive(data.book) : null, settings: profile && !merged.username ? { ...merged, username: profile.username } : merged,
-    source: ['masters', 'lichess', 'book', 'none'].includes(data.source) ? data.source : 'masters', mistakes, profile, analysisCache: cleanCache(data.analysisCache),
-    theoryCache: { masters: cleanTheory(data.theoryCache?.masters), lichess: cleanTheory(data.theoryCache?.lichess) }, reviewLog: cleanLog(data.reviewLog),
+    source: ['masters', 'lichess', 'book', 'none'].includes(data.source) ? data.source : 'masters', mistakes, profile, reviewLog: cleanLog(data.reviewLog),
     grownAt: Number(data.grownAt) || 0, grownGames: Number.isInteger(data.grownGames) ? data.grownGames : cards.length ? source.games : 0,
     exportOptions: cleanExportOptions(data.exportOptions), backupAt: Number(data.backupAt) || 0, unfinished: Number(data.unfinished) || 0,
     path: [], inspection: null, cram: null, session: { done: 0, right: 0 }, reviewId: null, answer: null, undo: null, hint: false, drill: null, tree: 'all', flipped: false, reforge: false, revision: state.revision + 1 };
@@ -1249,9 +1272,10 @@ async function restore(file) {
       const graphs = graphsOf(data);
       for (const [i, graph] of graphs.entries()) await validateGraphGently(graph, done => { signal.throwIfAborted(); updateProgress(`${Math.round(100 * (i + done) / graphs.length)}% checked`); });
       restored = workspace(data, { cloudUrl: state.settings.cloudUrl });
+      for (const name in LOOKUPS) restored[name] = LOOKUPS[name](data);
     }, 'Restore failed');
     if (!restored || !confirm('Replace your games, repertoire and review progress with this backup?')) return;
-    Object.assign(state, restored, gameDefaults, { leakSearch: '', showDismissed: false, trainFocus: 'all', backupAt: Date.now() }); contextCache.clear();
+    Object.assign(state, restored, gameDefaults, { leakSearch: '', showDismissed: false, trainFocus: 'all', backupAt: Date.now() }); contextCache.clear(); cacheRevision++;
     await commit(); notify('Backup restored.');
   } catch (e) { notify(`Restore failed: ${e.message}`, true); }
 }
@@ -1479,7 +1503,7 @@ async function runAction(action) {
     reset: async () => {
       if (occupied() || !confirm('Reset local workspace? This deletes games, repertoire, username, profile, PGN draft, archive filters, dismissals and review progress. Engine settings, theme and reference book are kept. Download a backup first. Any cloud job stays on the server; delete it through Games → Filters and large archives → Delete cloud job.')) return;
       Object.assign(state, { graph: blankGraph(), sourceGraph: null, cards: [], mistakes: [], path: [], inspection: null, profile: null, draft: '', archive: null, dismissed: [], dismissedPositions: {}, showDismissed: false, leakSearch: '', leakSort: 'cost', leakLimit: 100, analysisCache: {}, theoryCache: {}, reviewLog: [], reviewId: null, answer: null, hint: false, undo: null, trainFocus: 'all', cram: null, session: {done:0,right:0}, drill: null, view: 'home', tree: 'all', flipped: false, ...gameDefaults, backupAt: 0, grownGames: 0, grownAt: 0, reforge: false, unfinished: 0, revision: state.revision + 1, settings: {...state.settings,username:''} });
-      contextCache.clear(); await commit(); notify('Local workspace cleared. Engine settings, theme and book kept. Cloud jobs are unchanged; delete through Games.');
+      contextCache.clear(); cacheRevision++; await commit(); notify('Local workspace cleared. Engine settings, theme and book kept. Cloud jobs are unchanged; delete through Games.');
     },
   };
   try { await actions[action]?.(); } catch (e) { notify(e.message, true); }
@@ -1522,7 +1546,7 @@ function recovery(reason, data) {
   $('#app').innerHTML = `<main class="recovery"><h1>Your saved workspace could not be opened</h1>
     <p>${esc(reason)}</p><p>Nothing has been changed or deleted. Download a copy first; it is a normal backup file that Settings can restore once the problem is fixed.</p>
     <div class="row">${data ? '<button type="button" class="button primary" id="rescue">Download my data</button>' : ''}<button type="button" class="button" id="retry">Try again</button><button type="button" class="button" id="fresh">Start with an empty workspace</button></div></main>`;
-  if (data) $('#rescue').onclick = () => download(`repertoire-forge-rescue-${dayKey()}.json`, JSON.stringify({ format: 'repertoire-forge', version: 1, createdAt: new Date().toISOString(), ...data }), 'application/json');
+  if (data) $('#rescue').onclick = () => download(`repertoire-forge-rescue-${dayKey()}.json`, JSON.stringify({ format: 'repertoire-forge', version: 1, createdAt: new Date().toISOString(), ...data, ...data.lookUps() }), 'application/json');
   $('#retry').onclick = () => location.reload();
   $('#fresh').onclick = async () => {
     if (!confirm('Delete the stored workspace on this device and start empty? Download your data first if you have not.')) return;
@@ -1537,7 +1561,7 @@ async function init() {
   try { db = await openStore(); data = await stored(); }
   catch (e) { state.storageError = `Local storage unavailable: ${e.message}. Download backups before closing.`; }
   try {
-    if (data) { Object.assign(state, workspace(data, {}, false)); contextCache.clear(); }
+    if (data) { Object.assign(state, workspace(data, {}, false)); contextCache.clear(); const { lookUps } = data; for (const name in LOOKUPS) readLater(name, () => LOOKUPS[name](lookUps())); }
     const view = location.hash.slice(2);
     if (isPage(view)) state.view = view;
     render();

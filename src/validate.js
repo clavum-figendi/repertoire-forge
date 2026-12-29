@@ -6,7 +6,7 @@
 // so start-up only verifies its shape; replaying a large archive there kept the page blank for a
 // long time on every launch.
 import { DEFAULT_SETTINGS, positionKey, sanOf } from './core.js';
-import { Position, spelled } from './position.js';
+import { Position, spelled, unpackMoves } from './position.js';
 import { MAIA_RATING, maiaRatings } from './maia.js';
 import { cloudBase, DEFAULT_CLOUD_URL } from './cloud-client.js';
 
@@ -37,8 +37,10 @@ function* graphChecks(g, deep) {
   if (g.lines !== undefined && (!Array.isArray(g.lines) || g.lines.length > 100000)) throw new Error('Invalid repertoire lines.');
   const texts = new Map(), shared = text => { const known = texts.get(text); if (known === undefined) texts.set(text, text); return known ?? text; };
   for (const line of g.lines || []) {
+    const packed = typeof line?.moves === 'string';
+    if (packed) line.moves = unpackMoves(line.moves);
     if (!line || !known(line.root || g.root) || !Array.isArray(line.moves) || line.moves.length > 2048) throw new Error('Invalid repertoire line.');
-    for (let i = 0; i < line.moves.length; i++) if (!(line.moves[i] = sharedUci(line.moves[i]))) throw new Error('Invalid repertoire line.');
+    if (!packed) for (let i = 0; i < line.moves.length; i++) if (!(line.moves[i] = sharedUci(line.moves[i]))) throw new Error('Invalid repertoire line.');
     if (deep) { const position = new Position(line.fen ?? `${line.root || g.root} 0 1`); if (!g.nodes) for (const uci of line.moves) position.move(uci); }
     if (!Number.isInteger(line.mistakePly) || line.mistakePly < 0 || line.mistakePly >= line.moves.length) { delete line.mistakePly; delete line.mistakeBy; }
     if (line.mistakeBy !== undefined && !['you', 'opponent'].includes(line.mistakeBy)) delete line.mistakeBy;

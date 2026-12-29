@@ -1,32 +1,34 @@
 import {importPgn, forkGraph, positionsOf, sourceLines, bringsGames} from './core.js';
 import {Position} from './position.js';
 
-const pause = () => new Promise(resolve => setTimeout(resolve, 0));
+export const pause = () => new Promise(resolve => setTimeout(resolve, 0));
 /**
  * The games of a workspace. Their positions follow from the lines, and only importing, backing up and
  * browsing games that were not analysed yet need them: `nodes` builds them when they are first read,
  * `rest` lets them go again. In storage an archive is its lines (a copy has no `nodes`).
  */
 export class Archive {
-  #nodes;
+  #nodes; #building;
   constructor(graph) {
     const { version, root, games, warnings, lines, nodes } = graph;
     Object.assign(this, { version, root, games, warnings, lines: lines ?? sourceLines(graph) });
     this.#nodes = nodes;
   }
+  /** Go on building for a while, from wherever it stands. */
+  #build(until = Infinity) {
+    this.#building ??= positionsOf(this);
+    while (!this.#nodes && performance.now() < until) this.#nodes = this.#building.next().value;
+    if (this.#nodes) this.#building = undefined;
+  }
   get nodes() {
-    const building = positionsOf(this);
-    while (!this.#nodes) this.#nodes = building.next().value;
+    if (!this.#nodes) this.#build();
     return this.#nodes;
   }
   /** Build the positions ahead of use, in short turns that keep the page responsive. */
   async wake(signal) {
-    for (const building = positionsOf(this); !this.#nodes; await pause()) {
-      signal?.throwIfAborted();
-      for (const until = performance.now() + 8; !this.#nodes && performance.now() < until;) this.#nodes = building.next().value;
-    }
+    for (; !this.#nodes; await pause()) { signal?.throwIfAborted(); this.#build(performance.now() + 10); }
   }
-  rest() { this.#nodes = undefined; }
+  rest() { this.#nodes = this.#building = undefined; }
   /** Add downloaded games in place, skipping the ones it has. */
   async append(text, { signal, ...options } = {}) {
     if (bringsGames(this, text)) await this.wake(signal);

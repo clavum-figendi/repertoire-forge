@@ -30,6 +30,17 @@ const uciOf = move => { const key = move & 0x1ffff; return cached(ucis, key, () 
 /** The one copy of a move's spelling, for graphs that come out of storage with a copy per edge. */
 export const spelled = text => cached(texts, text, () => text);
 
+// In storage a move is one character: 6 bits each for its squares, 3 for a promotion. Lines come back with
+// the shared spellings, without a string per move being read, checked and looked up.
+const squareNumber = (text, i) => text.charCodeAt(i) - 97 | text.charCodeAt(i + 1) - 49 << 3, squareName = n => 'abcdefgh'[n & 7] + ((n >> 3 & 7) + 1);
+const unpacked = new Array(6 << 12);
+export const packMoves = moves => String.fromCharCode(...moves.map(uci => squareNumber(uci, 0) | squareNumber(uci, 2) << 6 | ' nbrq'.indexOf(uci[4] ?? ' ') << 12));
+export function unpackMoves(text) {
+  const moves = new Array(text.length);
+  for (let i = 0; i < text.length; i++) { const code = text.charCodeAt(i); moves[i] = unpacked[code] ??= spelled(squareName(code) + squareName(code >> 6) + ' nbrq'[code >> 12].trim()); }
+  return moves;
+}
+
 /** SAN without the = of a promotion and without check signs or annotations; castling may be written with zeros. */
 function bareSan(text) {
   let san = text.includes('=') ? text.replace('=', '') : text;
