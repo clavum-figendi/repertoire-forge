@@ -1,4 +1,4 @@
-import {importPgn} from './core.js';
+import {importPgn, forkGraph} from './core.js';
 
 // One game is staged atomically by the parser. Earlier completed games stay usable.
 export function appendArchiveBatch(graph,text,{maxStoredPlies=80}={}) {
@@ -32,7 +32,7 @@ export function splitPgn(text) {
  */
 export async function importPgnGently(text, existing, { deduplicate = false, signal, onProgress, batch = 40 } = {}) {
   const games = splitPgn(text.replace(/^\uFEFF/, ''));
-  let graph = existing ? structuredClone(existing) : null;
+  let graph = existing ? forkGraph(existing) : null;
   for (let i = 0; i < games.length || !graph; i += batch) {
     signal?.throwIfAborted();
     const chunk = games.slice(i, i + batch).join('\n'), known = graph?.warnings.length ?? 0;

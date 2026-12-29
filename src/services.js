@@ -1,4 +1,4 @@
-import { Chess } from 'chess.js';
+import { Position } from './position.js';
 
 const BASE = import.meta.env?.BASE_URL || './';
 const ENGINE = 'engine/stockfish-17.1-lite-single-03e3232.js';
@@ -48,9 +48,8 @@ export async function createEngine(onStatus = () => {}) {
     evaluate(fen, settings = {}) {
       const task = async () => {
         if (closed) throw new Error('Stockfish is closed');
-        const chess = new Chess(fen);
-        if (chess.isCheckmate()) return {bestMove:null, scoreCp:-100000,mate:0,depth:0,pv:[],source:'stockfish'};
-        if (chess.isStalemate()) return {bestMove:null,scoreCp:0,depth:0,pv:[],source:'stockfish'};
+        const position = new Position(fen);
+        if (!position.hasMoves()) return position.isCheck() ? {bestMove:null, scoreCp:-100000,mate:0,depth:0,pv:[],source:'stockfish'} : {bestMove:null,scoreCp:0,depth:0,pv:[],source:'stockfish'};
         const depth = Math.max(1, Math.min(24, Math.round(Number(settings.depth) || 14)));
         const multiPV = Math.max(1, Math.min(5, Math.round(Number(settings.multiPV) || 1)));
         current = {lines:new Map(), multiPV};
@@ -62,14 +61,15 @@ export async function createEngine(onStatus = () => {}) {
           const line = await done, info = current.lines.get(1);
           if (!info) throw new Error('Stockfish returned no scored principal variation');
           const bestMove = line.split(/\s+/)[1];
-          if (!chess.moves({verbose:true}).some(m => m.from+m.to+(m.promotion || '') === bestMove)) throw new Error('Engine returned an illegal move');
+          if (!position.moves(bestMove.slice(0,2)).some(m => m.from+m.to+(m.promotion || '') === bestMove)) throw new Error('Engine returned an illegal move');
           if (info.pv[0] !== bestMove) throw new Error('Stockfish principal variation does not match final bestmove');
           const variations = [...current.lines.values()].sort((a,b) => a.multipv-b.multipv).map(variation => {
-            const board = new Chess(fen);
+            const board = new Position(fen);
             if (!variation.pv.length) throw new Error('Stockfish returned an empty principal variation');
             for (const move of variation.pv) {
               try {
-                if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(move) || !board.move({from:move.slice(0,2),to:move.slice(2,4),promotion:move[4]})) throw new Error('Invalid UCI move');
+                if (!/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(move)) throw new Error('Invalid UCI move');
+                board.move(move);
               } catch { throw new Error('Stockfish returned an illegal principal variation'); }
             }
             return {...variation,bestMove:variation.pv[0]};
@@ -99,7 +99,7 @@ async function request(url, {signal,limit=30*1024*1024,accept='application/json'
 }
 export async function getTheory(fen, source = 'masters', signal) {
   if (!['masters','lichess'].includes(source)) throw new Error('Unknown theory source');
-  new Chess(fen);
+  new Position(fen);
   const key=source+':'+fen.split(' ').slice(0,4).join(' ');
   if(theoryCache.has(key))return structuredClone(theoryCache.get(key));
   const task=async()=>{

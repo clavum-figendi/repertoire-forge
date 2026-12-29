@@ -1,4 +1,4 @@
-import {Chess} from 'chess.js';
+import {Position} from './position.js';
 export function wdlPercentages(move) {
  const counts=['white','draws','black'].map(k=>Math.max(0,Number(move[k])||0));
  const total=counts.reduce((a,b)=>a+b,0);if(!total)return [0,0,0];
@@ -9,13 +9,11 @@ export function wdlPercentages(move) {
  return rounded;
 }
 export function variationText(fen,pv,maxPlies=16) {
- const chess=new Chess(fen),parts=[];
+ const position=new Position(fen),parts=[];
  for(const uci of (pv||[]).slice(0,maxPlies)){
   if(!/^[a-h][1-8][a-h][1-8][qrbn]?$/.test(uci))break;
-  const turn=chess.turn(),number=chess.fen().split(' ')[5];
-  try {const m=chess.move({from:uci.slice(0,2),to:uci.slice(2,4),promotion:uci[4]});if(!m)break;
-   parts.push(`${turn==='w'?number+'. ':parts.length===0?number+'... ':''}${m.san}`);
-  }catch{break;}
+  const turn=position.turn(),number=position.fen().split(' ')[5];
+  try {parts.push(`${turn==='w'?number+'. ':parts.length===0?number+'... ':''}${position.move(uci).san}`);}catch{break;}
  }
  return parts.join(' ');
 }

@@ -1,4 +1,4 @@
-import { Chess } from 'chess.js';
+import { inspectPgn } from './core.js';
 
 const CONTROLS = ['bullet', 'blitz', 'rapid', 'classical'];
 const RECORD_LIMIT = 2 * 1024 * 1024;
@@ -110,12 +110,12 @@ function chesscomPgn(game, options) {
   if (typeof game.pgn !== 'string' || !Number.isFinite(game.end_time) || !inWindow((game.start_time ?? game.end_time) * 1000, options)) return null;
   const result = /\[Result\s+"([^"]+)"\]/.exec(game.pgn)?.[1];
   if (!['1-0','0-1','1/2-1/2'].includes(result)) return null;
-  const chess = new Chess();
-  try { chess.loadPgn(game.pgn); } catch { throw new Error(`Invalid PGN in Chess.com archive${game.url ? ': ' + game.url : ''}`); }
-  if (chess.header().Variant && chess.header().Variant.toLowerCase() !== 'standard') return null;
-  if (chess.history().length <= 2 * options.minMoves) return null;
+  let headers, plies;
+  try { ({ headers, plies } = inspectPgn(game.pgn)); } catch { throw new Error(`Invalid PGN in Chess.com archive${game.url ? ': ' + game.url : ''}`); }
+  if (headers.Variant && headers.Variant.toLowerCase() !== 'standard') return null;
+  if (plies <= 2 * options.minMoves) return null;
   // Chess.com Site is often just "Chess.com"; core dedup needs the unique URL.
-  const link = game.url || chess.header().Link;
+  const link = game.url || headers.Link;
   if (typeof link !== 'string' || !/^https:\/\/(?:www\.)?chess\.com\/game\/(?:live|daily)\/\d+$/.test(link)) throw new Error('Chess.com game is missing a trustworthy game URL');
   const site = `[Site "${link}"]`;
   return /^\[Site\s+"[^"\r\n]*"\]/m.test(game.pgn) ? game.pgn.replace(/^\[Site\s+"[^"\r\n]*"\]/m, site) : site + '\n' + game.pgn;
@@ -186,7 +186,7 @@ async function* lichessGames(username, options) {
     if (typeof game.moves === 'string') plies = game.moves.trim() ? game.moves.trim().split(/\s+/).length : 0;
     else {
       if (typeof game.pgn !== 'string') throw new Error('Lichess game is missing moves and PGN');
-      const chess = new Chess(); chess.loadPgn(game.pgn); plies = chess.history().length;
+      plies = inspectPgn(game.pgn).plies;
     }
     yield plies > 2 * options.minMoves ? lichessPgn(game) : null;
   }

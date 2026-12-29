@@ -1,4 +1,4 @@
-import {Chess} from 'chess.js';
+import {Position} from './position.js';
 
 export function boardFlipped(view, recallTurn, preference, drillSide) {
   if (view === 'Memorize' && recallTurn) return recallTurn === 'b';
@@ -11,7 +11,7 @@ export function startDrill(graph, side, root = graph.root) {
   const fen = graph.nodes[root]?.fen;
   if (!fen) throw new Error('Unknown starting position.');
   const lines = (graph.lines || []).filter(line => (line.root || graph.root) === root && line.moves.length);
-  return { side, fen, turn:new Chess(fen).turn(), lines, moves:[], outcome:lines.length ? null : 'exhausted', expected:[] };
+  return { side, fen, turn:new Position(fen).turn(), lines, moves:[], outcome:lines.length ? null : 'exhausted', expected:[] };
 }
 
 export function drillChoices(session) {
@@ -29,15 +29,14 @@ export function drillChoices(session) {
 
 export function advanceDrill(session, uci) {
   if (session.outcome) return session;
-  const board = new Chess(session.fen);
-  const move = board.move({from:uci.slice(0,2),to:uci.slice(2,4),promotion:uci[4]});
+  const board = new Position(session.fen), {san} = board.move(uci);
   const choices = drillChoices(session), accepted = choices.find(m=>m.uci===uci);
   const ply = session.moves.length;
   const lines = session.lines.filter(line=>line.moves[ply]===uci);
   let outcome = !accepted ? choices.some(m=>m.refutation) ? 'missed-refutation' : 'off-book'
     : accepted.refutation ? session.turn === session.side ? 'refutation' : 'refuted'
     : !lines.some(line=>line.moves.length>ply+1) ? 'exhausted' : null;
-  return {...session,fen:board.fen(),turn:board.turn(),lines,moves:[...session.moves,{uci,san:move.san}],outcome,expected:!accepted?choices.map(m=>m.uci):[],previousFen:session.fen};
+  return {...session,fen:board.fen(),turn:board.turn(),lines,moves:[...session.moves,{uci,san}],outcome,expected:!accepted?choices.map(m=>m.uci):[],previousFen:session.fen};
 }
 
 export function chooseDrillReply(choices, random = Math.random) {

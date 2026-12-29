@@ -9,6 +9,8 @@
 - Reviews no longer scan every cached position when saving. Deeper Stockfish evaluations now persist even when the number of positions stays the same.
 - Opening statistics ignore mistakes in hypothetical PGN variations. Missing results no longer appear as wins or losses.
 - Restoring a workspace clears previous search filters and practice progress for the current session.
+- **Chess rules built for bulk work** (`src/position.js`) replace chess.js in the app and the cloud worker. With 2,500 games on a desktop: importing takes 1 s instead of 33 s, analysing again from the cache 0.5 s instead of 4 s, replaying a backup 1.6 s instead of 16 s, and the games take 40% less memory. Results are the same to the letter; chess.js stays as the reference the tests play against. A Chess.com archive is read 13 times faster.
+- Adding games, or a move of your own, no longer copies the whole archive first: the new graph shares every position it does not change (`forkGraph` in `src/core.js`).
 
 ## 0.4.0
 

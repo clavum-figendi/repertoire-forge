@@ -1,4 +1,4 @@
-import { Chess } from 'chess.js';
+import { Position } from './position.js';
 
 // No model, runtime, worker, or network request is created until predictMaia.
 import { MAIA_RATING, modelFor } from './maia-ratings.js';
@@ -43,8 +43,8 @@ function getWorker() {
 export async function predictMaia(fen, { signal, rating = MAIA_RATING, priorFens = [] } = {}) {
   if (signal?.aborted) throw abortError();
   modelFor(rating);
-  const board = new Chess(fen);
-  if (!board.moves().length) return [];
+  const board = new Position(fen);
+  if (!board.hasMoves()) return [];
   const activeWorker = getWorker();
   const id = ++nextId;
   return new Promise((resolve, reject) => {

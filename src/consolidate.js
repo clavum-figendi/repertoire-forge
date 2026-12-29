@@ -7,8 +7,8 @@
 //     (your sound move, or the engine's fix where you erred);
 //   - every sound reply your opponents played (optionally only those met often enough);
 // and drops the mistake + refutation endings. Branches always end on a move of yours.
-import { Chess } from 'chess.js';
 import { positionKey, linesToPgn } from './core.js';
+import { Position } from './position.js';
 import { linesForSide } from './insights.js';
 
 const other = turn => (turn === 'w' ? 'b' : 'w');
@@ -86,8 +86,8 @@ export function consolidate(graph, cards = [], { side = 'w', username = '', minR
           const known = edgeOf(key, uci);
           if (known) { edge = { uci, san: known.san, to: known.to, count: child.count }; place(graph.nodes[known.to].fen); }
           else {
-            const chess = new Chess(node.fen), m = chess.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] });
-            edge = { uci, san: m.san, to: place(chess.fen()).key, count: child.count };
+            const position = new Position(node.fen), { san } = position.move(uci);
+            edge = { uci, san, to: place(position.fen()).key, count: child.count };
           }
           node.edges.push(edge); stats.moves++;
         }

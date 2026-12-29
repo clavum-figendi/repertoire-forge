@@ -1,4 +1,4 @@
-import { Chess } from 'chess.js';
+import { Position } from './position.js';
 
 const NAMES = { k: 'king', q: 'queen', r: 'rook', b: 'bishop', n: 'knight', p: 'pawn' };
 const BASE = import.meta.env?.BASE_URL || './';
@@ -31,8 +31,8 @@ export function mountBoard(root, options) {
   let selected = null, drag = null;
   const o = { interactive: false, flipped: false, arrows: [], marks: {}, ...options };
   function draw() {
-    const chess = new Chess(o.fen);
-    const legal = selected ? chess.moves({ square: selected, verbose: true }) : [];
+    const chess = new Position(o.fen);
+    const legal = selected ? chess.moves(selected) : [];
     const ranks = o.flipped ? [1, 2, 3, 4, 5, 6, 7, 8] : [8, 7, 6, 5, 4, 3, 2, 1], files = o.flipped ? [...FILES].reverse() : [...FILES];
     let html = '';
     ranks.forEach((rank, ri) => files.forEach((file, fi) => {
@@ -48,8 +48,8 @@ export function mountBoard(root, options) {
     root.innerHTML = `<div class="board-grid ${o.interactive ? 'interactive' : ''}" role="grid" aria-label="Chess board">${html}</div><svg class="board-arrows" viewBox="0 0 8 8" aria-hidden="true">${arrowSvg(o.arrows, o.flipped)}</svg>`;
   }
   async function attempt(from, to) {
-    const chess = new Chess(o.fen);
-    const moves = chess.moves({ square: from, verbose: true }).filter(m => m.to === to);
+    const chess = new Position(o.fen);
+    const moves = chess.moves(from).filter(m => m.to === to);
     if (!moves.length) return false;
     let promotion = '';
     if (moves.some(m => m.promotion)) {
@@ -60,26 +60,25 @@ export function mountBoard(root, options) {
     await o.onMove?.(from + to + promotion);
     return true;
   }
+  const movable = square => { const position = new Position(o.fen); return position.get(square)?.color === position.turn(); };
   async function tap(square) {
     if (!o.interactive) return;
     if (selected && selected !== square && await attempt(selected, square)) return;
-    const p = new Chess(o.fen).get(square);
-    selected = p && p.color === new Chess(o.fen).turn() && selected !== square ? square : null;
+    selected = movable(square) && selected !== square ? square : null;
     draw();
     root.querySelector(`[data-square="${square}"]`)?.focus({ preventScroll: true });
   }
   root.onpointerdown = e => {
     const b = e.target.closest('[data-square]');
     if (!b || !o.interactive || e.button > 0) return;
-    const p = new Chess(o.fen).get(b.dataset.square);
-    drag = { from: b.dataset.square, x: e.clientX, y: e.clientY, id: e.pointerId, ghost: null, movable: p && p.color === new Chess(o.fen).turn() };
+    drag = { from: b.dataset.square, x: e.clientX, y: e.clientY, id: e.pointerId, ghost: null, movable: movable(b.dataset.square) };
     if (drag.movable) root.setPointerCapture(e.pointerId);
   };
   root.onpointermove = e => {
     if (!drag?.movable || drag.id !== e.pointerId) return;
     if (!drag.ghost && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) < 6) return;
     if (!drag.ghost) {
-      const p = new Chess(o.fen).get(drag.from), from = root.querySelector(`[data-square="${drag.from}"]`);
+      const p = new Position(o.fen).get(drag.from), from = root.querySelector(`[data-square="${drag.from}"]`);
       selected = drag.from; draw();
       drag.ghost = document.createElement('img');
       drag.ghost.src = pieceSrc(p.color, p.type); drag.ghost.className = 'drag-ghost'; drag.ghost.alt = '';
@@ -136,11 +135,12 @@ function choosePromotion(color) {
   });
 }
 
+/** The pieces of a FEN, eighth rank first: {color, type} or null per square. */
+export const boardOf = fen => fen.slice(0, fen.indexOf(' ')).split('/').map(row => [...row].flatMap(c => c > '9' ? { color: c < 'a' ? 'w' : 'b', type: c.toLowerCase() } : Array(Number(c)).fill(null)));
 /** Static SVG thumbnail of a position (for lists). */
 export function miniBoard(fen, { flipped = false, arrows = [] } = {}) {
-  const chess = new Chess(fen);
   let cells = '';
-  chess.board().forEach((row, r) => row.forEach((p, f) => {
+  boardOf(fen).forEach((row, r) => row.forEach((p, f) => {
     const x = flipped ? 7 - f : f, y = flipped ? 7 - r : r;
     cells += `<rect x="${x}" y="${y}" width="1" height="1" class="${(r + f) % 2 ? 'd' : 'l'}"/>`;
     if (p) cells += `<image href="${pieceSrc(p.color, p.type)}" x="${x}" y="${y}" width="1" height="1"/>`;

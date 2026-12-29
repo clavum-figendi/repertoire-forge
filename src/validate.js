@@ -5,8 +5,8 @@
 // (`deep`, the default). The app's own storage was written from data that already passed that check,
 // so start-up only verifies its shape; replaying a large archive there kept the page blank for a
 // long time on every launch.
-import { Chess } from 'chess.js';
-import { DEFAULT_SETTINGS, positionKey } from './core.js';
+import { DEFAULT_SETTINGS, positionKey, sanOf } from './core.js';
+import { Position, spelled } from './position.js';
 import { MAIA_RATING, maiaRatings } from './maia.js';
 import { cloudBase, DEFAULT_CLOUD_URL } from './cloud-client.js';
 
@@ -14,7 +14,14 @@ export const BOARD_THEMES = Object.freeze(['slate', 'wood', 'green']);
 export const DEFAULTS = Object.freeze({ ...DEFAULT_SETTINGS, depth: 12, newPerDay: 20, theme: 'auto', boardTheme: BOARD_THEMES[0] });
 export const EXPORT_DEFAULTS = Object.freeze({ content: 'consolidated', side: 'both', layout: 'tree', minReplies: 1, annotate: false });
 const UCI = /^[a-h][1-8][a-h][1-8][qrbn]?$/;
-const sanOf = (fen, uci) => { try { return new Chess(fen).move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] }).san; } catch { return uci; } };
+// Storage and JSON return every move name as a copy of its own. Well-formed ones are swapped for the shared
+// copy, which halves a large graph; each spelling is matched against the pattern only the first time.
+const uciTexts = new Map();
+function sharedUci(text) {
+  let known = uciTexts.get(text);
+  if (known === undefined && typeof text === 'string' && UCI.test(text)) uciTexts.set(known = spelled(text), known);
+  return known;
+}
 
 /** Deep validation in slices, so a large backup can be checked without freezing the page. */
 export async function validateGraphGently(g, onProgress) {
@@ -24,29 +31,39 @@ export function validateGraph(g, { deep = true } = {}) { for (const done of grap
 /** Yields the fraction checked every few thousand positions. */
 function* graphChecks(g, deep) {
   if (!g || g.version !== 1 || !g.nodes || !g.nodes[g.root] || !Number.isInteger(g.games) || g.games < 0) throw new Error('Invalid repertoire graph.');
-  const entries = Object.entries(g.nodes); if (entries.length > 200000) throw new Error('Backup exceeds the 200,000-position limit.');
+  const keys = Object.keys(g.nodes); if (keys.length > 200000) throw new Error('Backup exceeds the 200,000-position limit.');
   if (g.lines !== undefined && (!Array.isArray(g.lines) || g.lines.length > 100000)) throw new Error('Invalid repertoire lines.');
+  const texts = new Map(), shared = text => { const known = texts.get(text); if (known === undefined) texts.set(text, text); return known ?? text; };
   for (const line of g.lines || []) {
-    if (!line || !g.nodes[line.root || g.root] || !Array.isArray(line.moves) || line.moves.length > 2048 || line.moves.some(uci => typeof uci !== 'string' || !UCI.test(uci))) throw new Error('Invalid repertoire line.');
+    if (!line || !g.nodes[line.root || g.root] || !Array.isArray(line.moves) || line.moves.length > 2048) throw new Error('Invalid repertoire line.');
+    for (let i = 0; i < line.moves.length; i++) if (!(line.moves[i] = sharedUci(line.moves[i]))) throw new Error('Invalid repertoire line.');
     if (!Number.isInteger(line.mistakePly) || line.mistakePly < 0 || line.mistakePly >= line.moves.length) { delete line.mistakePly; delete line.mistakeBy; }
     if (line.mistakeBy !== undefined && !['you', 'opponent'].includes(line.mistakeBy)) delete line.mistakeBy;
     for (const k of ['opening', 'variation']) line[k] = typeof line[k] === 'string' ? line[k].slice(0,250) : '';
     line.eco = typeof line.eco === 'string' && /^[A-E][0-9]{2}$/.test(line.eco) ? line.eco : '';
     for (const k of ['white', 'black', 'result', 'gameId']) if (line[k] !== undefined && typeof line[k] !== 'string') delete line[k];
+    for (const k of ['root', 'fen', 'opening', 'variation', 'eco', 'white', 'black', 'result']) if (line[k]) line[k] = shared(line[k]);
   }
   let checked = 0;
-  for (const [key, n] of entries) {
-    delete n.analysis; delete n.theory; delete n.maia;
+  for (const key of keys) {
+    const n = g.nodes[key];
+    // Deleting costs an object its compact layout, so only what is there goes.
+    for (const k of ['analysis', 'theory', 'maia']) if (n[k] !== undefined) delete n[k];
     if (typeof n.fen !== 'string' || !Array.isArray(n.edges)) throw new Error('Invalid position key or edges.');
-    if (deep) { new Chess(n.fen); if (key !== positionKey(n.fen)) throw new Error('Invalid position key or edges.'); }
+    n.key = key;
+    let position = deep && new Position(n.fen);
+    if (deep && key !== positionKey(n.fen)) throw new Error('Invalid position key or edges.');
     for (const e of n.edges) {
-      if (!Number.isInteger(e.count) || e.count < 0 || typeof e.san !== 'string' || !UCI.test(e.uci)) throw new Error('Invalid move data.');
+      const uci = sharedUci(e.uci);
+      if (!Number.isInteger(e.count) || e.count < 0 || typeof e.san !== 'string' || !uci) throw new Error('Invalid move data.');
       if (!g.nodes[e.to]) throw new Error('Broken graph link.');
+      e.uci = uci; e.san = shared(e.san);
       if (!deep) continue;
-      const c = new Chess(n.fen); c.move({ from: e.uci.slice(0, 2), to: e.uci.slice(2, 4), promotion: e.uci[4] });
-      if (positionKey(c.fen()) !== e.to) throw new Error('Illegal graph transition.');
+      if (e !== n.edges[0]) position = new Position(n.fen);
+      position.move(uci);
+      if (position.key() !== e.to) throw new Error('Illegal graph transition.');
     }
-    if (++checked % 2000 === 0) yield checked / entries.length;
+    if (++checked % 2000 === 0) yield checked / keys.length;
   }
 }
 export function validateCards(cards, { deep = true } = {}) {
@@ -56,10 +73,9 @@ export function validateCards(cards, { deep = true } = {}) {
     if (!UCI.test(c.uci) || !['due', 'interval', 'ease', 'repetitions', 'lapses'].every(k => Number.isFinite(c[k]))) throw new Error('Invalid review card.');
     // Shape-only checks keep what is stored; a missing move name is still filled in.
     if (!deep && typeof c.san === 'string' && c.san) continue;
-    new Chess(c.fen);
+    const position = new Position(c.fen);
     if (c.id !== positionKey(c.fen)) throw new Error('Invalid card position identity.');
-    const chess = new Chess(c.fen), m = chess.move({ from: c.uci.slice(0, 2), to: c.uci.slice(2, 4), promotion: c.uci[4] });
-    c.san = m.san;
+    c.san = position.move(c.uci).san;
     if (c.kind !== undefined && !['move', 'fix', 'punish'].includes(c.kind)) delete c.kind;
     if (c.played !== undefined) { if (!UCI.test(c.played)) { delete c.played; delete c.playedSan; } else c.playedSan = sanOf(c.fen, c.played); }
     for (const k of ['seen', 'loss']) if (c[k] !== undefined && !Number.isFinite(c[k])) delete c[k];
@@ -73,8 +89,7 @@ export function cleanMistakes(list, { deep = true } = {}) {
   return list.slice(0, 20000).filter(m => m && UCI.test(m.uci) && UCI.test(m.best) && ['you', 'opponent'].includes(m.by) && Number.isFinite(m.loss) && Number.isFinite(m.count)).map(m => {
     // Entries this app stored are complete already; anything else is rebuilt from the position.
     if (!deep && [m.id, m.key, m.fen, m.san, m.bestSan].every(text) && Array.isArray(m.games) && (m.reply === undefined || text(m.replySan))) return m;
-    new Chess(m.fen);
-    const after = new Chess(m.fen); after.move({ from: m.uci.slice(0, 2), to: m.uci.slice(2, 4), promotion: m.uci[4] });
+    const after = new Position(m.fen); after.move(m.uci);
     const reply = UCI.test(m.reply || '') ? m.reply : undefined;
     return { id: positionKey(m.fen) + ':' + m.uci, key: positionKey(m.fen), fen: m.fen, uci: m.uci, san: sanOf(m.fen, m.uci), best: m.best, bestSan: sanOf(m.fen, m.best), loss: m.loss, by: m.by, count: m.count,
       ...(reply ? { reply, replySan: sanOf(after.fen(), reply) } : {}),

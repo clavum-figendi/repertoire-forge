@@ -86,7 +86,9 @@ test('stored data is checked for shape only; backups are replayed move by move, 
 test('position contexts read off the graph match a full replay', () => {
   const graph = importPgn([game('Me', 'A', '1. e4 e5 2. Nf3 Nc6 3. Bb5 a6'), '[White "B"]\n[Black "Me"]\n[ECO "D06"]\n[Opening "Queen\'s Gambit"]\n\n1. d4 d5 2. c4 e6 *'].join('\n\n'));
   const start = graph.nodes[graph.root].fen, replayed = buildContextIndex(graph.lines, start), walked = buildContextIndex(graph.lines, start, graph);
-  assert.deepEqual([...walked], [...replayed]);
+  const spelledOut = index => [...index].map(([key, { fen, start, sans, ucis, opening, variation }]) => ({ key, fen, start, sans, ucis, opening, variation }));
+  assert.deepEqual(spelledOut(walked), spelledOut(replayed));
+  assert.deepEqual(walked.get(keyAfter('e4', 'e5')).sans, ['e4', 'e5'], 'a position on a longer line only names the moves that reach it');
   assert.equal(walked.get(keyAfter('d4', 'd5', 'c4')).opening, 'D06 · Queen\'s Gambit');
 });
 

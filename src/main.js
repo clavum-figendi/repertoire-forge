@@ -1,6 +1,6 @@
 import { indexGames, filterGames } from './game-search.js';
-import { Chess } from 'chess.js';
-import { positionKey, backsolve, reviewCard, addMove, removeMove } from './core.js';
+import { Position, START } from './position.js';
+import { positionKey, sanOf, backsolve, reviewCard, addMove, removeMove, addPath, forkGraph } from './core.js';
 import { consolidate, repertoirePgn } from './consolidate.js';
 import { createEngine, getTheory, fetchGames } from './services.js';
 import { exportAnki, exportCsv, download } from './export.js';
@@ -11,7 +11,7 @@ import { appendArchiveBatch, importPgnGently } from './archive-workspace.js';
 import { cloudBase, cloudRequest, DEFAULT_CLOUD_URL } from './cloud-client.js';
 import { mountBoard, miniBoard } from './board.js';
 import { wdlPercentages, variationText } from './analysis-display.js';
-import { cleanDismissals, recallCards, mistakePosition, buildContextIndex, selectMistakes, archiveOptions } from './repertoire-management.js';
+import { cleanDismissals, recallCards, mistakePosition, positionAfter, buildContextIndex, selectMistakes, archiveOptions } from './repertoire-management.js';
 import { DEFAULTS, EXPORT_DEFAULTS, BOARD_THEMES, validateGraph, validateGraphGently, validateCards, cleanMistakes, cleanCache, cleanTheory, cleanLog, cleanExportOptions, boundedSettings, cleanProfile } from './validate.js';
 import { detectIdentity, linesForSide, trainingQueue, intervalPreview, moveText, streak, coverage, dayKey, reviewSummary, openingStats, dueForecast, slipsByMove, hardestCards } from './insights.js';
 import './style.css';
@@ -28,8 +28,8 @@ const $ = s => document.querySelector(s);
 /** True while any blocking task OR a background import/analysis owns shared state. */
 const occupied = () => state.busy || state.background;
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const START_FEN = new Chess().fen(), DEMO_FEN = 'rnbqkb1r/pppp1ppp/5n2/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3';
-function blankGraph() { const key = positionKey(START_FEN); return { version: 1, root: key, nodes: { [key]: { key, fen: START_FEN, visits: 0, edges: [] } }, games: 0, warnings: [], lines: [] }; }
+const DEMO_FEN = 'rnbqkb1r/pppp1ppp/5n2/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3';
+function blankGraph() { const key = positionKey(START); return { version: 1, root: key, nodes: { [key]: { key, fen: START, visits: 0, edges: [] } }, games: 0, warnings: [], lines: [] }; }
 
 const gameDefaults = { gameSearch: '', gameSide: '', gameResult: '', gameSlip: '', gameLimit: 60 };
 const state = {
@@ -101,7 +101,6 @@ function checkpointer(least) {
 const memo = compute => { let deps = [], value; return (...next) => { if (next.length !== deps.length || next.some((d, i) => d !== deps[i])) { value = compute(...next); deps = next; } return value; }; };
 
 // ---------- derived data ----------
-const sanOf = (fen, uci) => { try { return new Chess(fen).move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] }).san; } catch { return uci; } };
 const you = () => state.settings.username || state.profile?.username || '';
 const recalled = memo((cards, mistakes, dismissed, positions) => recallCards(cards, mistakes, dismissed, positions));
 const activeCards = () => recalled(state.cards, state.mistakes, state.dismissed, state.dismissedPositions, state.dismissed.length);
@@ -113,7 +112,7 @@ const dueCards = (focus = 'all') => queues[focus](activeCards(), state.reviewLog
 const queue = () => dueCards(state.trainFocus);
 const cardFor = key => state.cards.find(c => c.id === key);
 const mistakeMap = () => new Map(state.mistakes.map(m => [m.id, m]));
-const rootFen = () => state.graph.nodes[state.graph.root]?.fen || START_FEN;
+const rootFen = () => state.graph.nodes[state.graph.root]?.fen || START;
 const consolidated = memo((graph, cards, side, username) => consolidate(graph, cards, { side, username }));
 // `lines.length` is a dependency because a running import appends to the graph in place.
 const tree = (side = state.side) => consolidated(state.graph, state.cards, side, you(), state.graph.lines?.length);
@@ -444,7 +443,7 @@ function leakRow(m) {
   let thumb;
   if (mine) thumb = miniBoard(m.fen, { flipped: m.fen.split(' ')[1] === 'b', arrows: [{ from: m.uci.slice(0, 2), to: m.uci.slice(2, 4), kind: 'bad', weight: 0.6 }, { from: m.best.slice(0, 2), to: m.best.slice(2, 4), kind: 'good', weight: 0.9 }] });
   else {
-    const after = new Chess(m.fen); after.move({ from: m.uci.slice(0, 2), to: m.uci.slice(2, 4), promotion: m.uci[4] });
+    const after = positionAfter(m);
     thumb = miniBoard(after.fen(), { flipped: after.turn() === 'b', arrows: m.reply ? [{ from: m.reply.slice(0, 2), to: m.reply.slice(2, 4), kind: 'punish', weight: 0.9 }] : [] });
   }
   const gone = state.dismissed.includes(m.id), named = ctx && !ctx.opening.startsWith('Move prefix');
@@ -460,7 +459,7 @@ function leakRow(m) {
     <div class="leak-side"><b class="loss">${mine ? '−' : '+'}${pawns}</b><small>pawns</small>${m.games[0] ? `<a href="${esc(m.games[0])}" target="_blank" rel="noopener" class="link">game</a>` : ''}<button type="button" class="link" data-practice="${esc(mine ? m.key : childKey(m))}" ${gone ? 'disabled' : ''}>Practise</button><button type="button" class="link" data-dismiss-mistake="${esc(m.id)}">${gone ? 'Reinstate' : 'Dismiss mistake'}</button></div>
   </li>`;
 }
-function childKey(m) { const c = new Chess(m.fen); c.move({ from: m.uci.slice(0, 2), to: m.uci.slice(2, 4), promotion: m.uci[4] }); return positionKey(c.fen()); }
+const childKey = m => positionAfter(m).key();
 function orphanDismissals() {
   const ids = new Set(state.mistakes.map(m => m.id));
   return state.dismissed.filter(id => !ids.has(id)).map(id => {
@@ -507,7 +506,7 @@ function viewLeaks() {
 // ---------- Repertoire explorer ----------
 function viewRepertoire() {
   const fen = currentFen(), turn = fen.split(' ')[1], card = cardFor(currentKey()), edges = continuations();
-  const ucis = pathUcis() || [], crumbs = []; { const c = new Chess(rootFen()); for (const u of ucis) { const before = c.fen(); crumbs.push(moveText([c.move({ from: u.slice(0, 2), to: u.slice(2, 4), promotion: u[4] }).san], before)); } }
+  const ucis = pathUcis() || [], crumbs = []; { const c = new Position(rootFen()); for (const u of ucis) { const before = c.fen(); crumbs.push(moveText([c.move(u).san], before)); } }
   const mine = turn === state.side, compact = state.tree === 'consolidated', colour = state.side === 'w' ? 'White' : 'Black';
   const known = you();
   const total = edges.reduce((n, e) => n + e.count, 0) || 1;
@@ -879,7 +878,8 @@ async function addOwnMove(uci) {
     const key = currentKey(), known = continuations().find(e => e.uci === uci);
     if (known) { state.path.push(known.to); state.inspection = null; return render(); }
     state.graph = addMove(state.graph, key, uci);
-    state.sourceGraph = preserveManualPath(state.graph, key, uci);
+    // The archive keeps the addition too: the next analysis starts from there.
+    state.sourceGraph = addPath(state.sourceGraph || state.graph, { root: state.graph.root, fen: rootFen(), moves: [...(pathUcis() || []), uci], white: state.side === 'w' ? you() : '', black: state.side === 'b' ? you() : '' });
     const edge = state.graph.nodes[key].edges.find(e => e.uci === uci);
     state.path.push(edge.to); state.inspection = null; state.reforge = state.cards.length > 0;
     await commit();
@@ -896,19 +896,6 @@ async function removeOwnMove(uci) {
     await commit();
     notify(`Removed ${san}.`);
   } catch (e) { notify(e.message, true); }
-}
-function preserveManualPath(graph, key, uci) {
-  const source = structuredClone(state.sourceGraph || graph), root = graph.root, moves = [...(pathUcis() || []), uci];
-  const chess = new Chess(graph.nodes[root].fen);
-  for (const token of moves) {
-    const from = positionKey(chess.fen());
-    source.nodes[from] ||= { key: from, fen: chess.fen(), visits: 0, edges: [] };
-    const m = chess.move({ from: token.slice(0, 2), to: token.slice(2, 4), promotion: token[4] }), to = positionKey(chess.fen());
-    source.nodes[to] ||= { key: to, fen: chess.fen(), visits: 0, edges: [] };
-    if (!source.nodes[from].edges.some(e => e.uci === token)) source.nodes[from].edges.push({ uci: token, san: m.san, to, count: 0, manual: true });
-  }
-  source.lines ||= []; source.lines.push({ root, fen: graph.nodes[root].fen, moves, white: state.side === 'w' ? you() : '', black: state.side === 'b' ? you() : '', manual: true });
-  return source;
 }
 async function answerReview(uci) {
   const c = currentReview(); if (!c || state.answer) return;
@@ -1069,7 +1056,7 @@ async function importRemote({ platform, username }, sync = false) {
   if (occupied()) return notify('Finish the current task first.', true);
   state.archive = { history, minMoves, timeControls, from: dates[0], to: dates[1] };
   const before = state.sourceGraph || state.graph;
-  const graph = structuredClone(before);
+  const graph = forkGraph(before);
   let added = 0, capacityStop = false, matched = 0;
   // Background import: publish each batch as it arrives so the user can browse the growing
   // repertoire and train existing cards while the rest of the history is still fetching.
@@ -1230,7 +1217,7 @@ function openExport(side) {
   if (side) { state.exportOptions = { ...state.exportOptions, side }; $('#export-form [name="side"]').value = side; }
   // Opened from a position in the explorer, the export can be narrowed to the lines running through it.
   branch = side && state.view === 'repertoire' ? pathUcis() || [] : [];
-  const only = $('#export-branch'), sans = []; { const c = new Chess(rootFen()); for (const u of branch) sans.push(c.move({ from: u.slice(0, 2), to: u.slice(2, 4), promotion: u[4] }).san); }
+  const only = $('#export-branch'), sans = []; { const c = new Position(rootFen()); for (const u of branch) sans.push(c.move(u).san); }
   only.hidden = !branch.length; only.querySelector('input').checked = false; only.querySelector('b').textContent = moveText(sans, rootFen());
   $('#export-dialog').showModal(); updateExport();
 }
@@ -1367,10 +1354,9 @@ function bind() {
 function openKey(key) {
   const ctx = context(key);
   if (!ctx) return;
-  const c = new Chess(ctx.start === rootFen() ? rootFen() : ctx.start);
-  if (positionKey(c.fen()) !== state.graph.root) return notify('That line starts from a different position.', true);
-  const path = [];
-  for (const u of ctx.ucis) { c.move({ from: u.slice(0, 2), to: u.slice(2, 4), promotion: u[4] }); path.push(positionKey(c.fen())); }
+  const c = new Position(ctx.start), path = [];
+  if (c.key() !== state.graph.root) return notify('That line starts from a different position.', true);
+  for (const u of ctx.ucis) { c.move(u); path.push(c.key()); }
   Object.assign(state, { side: key.split(' ')[1], flipped: false, tree: 'all', path, inspection: null, view: 'repertoire' }); render();
 }
 async function backup() {

@@ -1,11 +1,12 @@
 import initSqlJs from 'sql.js';
 import {zipSync,strToU8} from 'fflate';
-import {Chess} from 'chess.js';
+import {Position} from './position.js';
+import {boardOf} from './board.js';
 
 const escapeHtml = value => String(value ?? '').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function boardHtml(fen) {
-  const chess=new Chess(fen);const pieces={wk:'♔',wq:'♕',wr:'♖',wb:'♗',wn:'♘',wp:'♙',bk:'♚',bq:'♛',br:'♜',bb:'♝',bn:'♞',bp:'♟'};
-  return '<table class="chess" role="img" aria-label="Chess position">'+chess.board().map((rank,r)=>'<tr>'+rank.map((p,c)=>`<td style="background:${(r+c)%2?'#8aa083':'#eee9d9'}">${p?pieces[p.color+p.type]:''}</td>`).join('')+'</tr>').join('')+'</table><small>'+ (chess.turn()==='w'?'White':'Black')+' to move</small>';
+  const pieces={wk:'♔',wq:'♕',wr:'♖',wb:'♗',wn:'♘',wp:'♙',bk:'♚',bq:'♛',br:'♜',bb:'♝',bn:'♞',bp:'♟'};
+  return '<table class="chess" role="img" aria-label="Chess position">'+boardOf(fen).map((rank,r)=>'<tr>'+rank.map((p,c)=>`<td style="background:${(r+c)%2?'#8aa083':'#eee9d9'}">${p?pieces[p.color+p.type]:''}</td>`).join('')+'</tr>').join('')+'</table><small>'+ (fen.split(' ')[1]==='w'?'White':'Black')+' to move</small>';
 }
 export function exportCsv(cards) {
   const cell=v=>'"'+(/^[=+\-@\t\r]/.test(String(v??''))?"'":'')+String(v??'').replaceAll('"','""')+'"';
@@ -21,7 +22,7 @@ export async function exportAnki(cards) {
     db.run('CREATE TABLE col (id integer primary key, crt integer, mod integer, scm integer, ver integer, dty integer, usn integer, ls integer, conf text, models text, decks text, dconf text, tags text); CREATE TABLE notes (id integer primary key, guid text, mid integer, mod integer, usn integer, tags text, flds text, sfld integer, csum integer, flags integer, data text); CREATE TABLE cards (id integer primary key, nid integer, did integer, ord integer, mod integer, usn integer, type integer, queue integer, due integer, ivl integer, factor integer, reps integer, lapses integer, left integer, odue integer, odid integer, flags integer, data text); CREATE TABLE revlog (id integer primary key,cid integer,usn integer,ease integer,ivl integer,lastIvl integer,factor integer,time integer,type integer); CREATE TABLE graves (usn integer,oid integer,type integer); CREATE INDEX ix_notes_usn ON notes(usn); CREATE INDEX ix_cards_sched ON cards(did,queue,due); CREATE INDEX ix_cards_nid ON cards(nid);');
     db.run('INSERT INTO col VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)',[1,sec,now,now,11,0,-1,0,JSON.stringify({nextPos:cards.length+1,curDeck:did,activeDecks:[did]}),JSON.stringify({[mid]:model}),JSON.stringify({[did]:deck}),JSON.stringify({1:{id:1,name:'Default',mod:sec,usn:0,maxTaken:60,timer:0,autoplay:true,replayq:true,new:{delays:[1,10],ints:[1,4,0],initialFactor:2500,perDay:20,order:1},rev:{perDay:200,ease4:1.3,fuzz:0.05,ivlFct:1,maxIvl:36500,hardFactor:1.2},lapse:{delays:[10],mult:0,minInt:1,leechFails:8,leechAction:0}}}),'{}']);
     const seen=new Set();let n=0;
-    for(const card of cards){if(seen.has(card.id))continue;seen.add(card.id);const chess=new Chess(card.fen);const move=chess.move({from:card.uci.slice(0,2),to:card.uci.slice(2,4),promotion:card.uci[4]});if(!move)throw new Error('Cannot export illegal flashcard');const id=now+n++;const front=boardHtml(card.fen);
+    for(const card of cards){if(seen.has(card.id))continue;seen.add(card.id);const move=new Position(card.fen).move(card.uci);const id=now+n++;const front=boardHtml(card.fen);
       // The note's identity is its position alone (two independent 32-bit hashes), never its place in this
       // export: re-importing a newer deck then updates the note and keeps its Anki review history.
       let h1=2166136261,h2=5381;for(const c of card.id){const code=c.charCodeAt(0);h1=Math.imul(h1^code,16777619);h2=(Math.imul(h2,33)^code)|0;}const guid='rf'+(h1>>>0).toString(36)+(h2>>>0).toString(36);

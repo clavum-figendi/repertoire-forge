@@ -11,7 +11,7 @@ if(start<12||end<start) throw Error('Upstream engine wrapper changed');
 let factory=original.slice(start,end).replace(/require\("(?:fs|path)"\)/g,'null');
 if(/\beval\s*\(|new\s+Function\b/.test(factory)) throw Error('Dynamic code generation forbidden: audit upstream build');
 await writeFile('generated/stockfish.js',original.slice(0,original.indexOf('!function'))+'\nvar Te;\n'+factory+'\nexport default e;\n');
-await build({entryPoints:['src/worker.js'],bundle:true,format:'esm',platform:'neutral',target:'es2022',outfile:'dist/worker.js',external:['./stockfish.wasm','cloudflare:workers'],alias:{'chess.js':new URL('./node_modules/chess.js/dist/esm/chess.js',import.meta.url).pathname},define:{global:'undefined',process:'undefined'},minify:true,legalComments:'inline'});
+await build({entryPoints:['src/worker.js'],bundle:true,format:'esm',platform:'neutral',target:'es2022',outfile:'dist/worker.js',external:['./stockfish.wasm','cloudflare:workers'],define:{global:'undefined',process:'undefined'},minify:true,legalComments:'inline'});
 const js=await readFile('dist/worker.js','utf8');
 if(/\beval\s*\(|new\s+Function\b/.test(js)) throw Error('Bundle contains dynamic code generation');
 // The browser build reserves all 128 MiB before JS heap. Bound the module

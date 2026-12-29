@@ -1,6 +1,6 @@
 // Pure helpers behind the interface: identity detection, training queue, contexts, coverage.
-import { Chess } from 'chess.js';
-import { positionKey, reviewCard } from './core.js';
+import { reviewCard } from './core.js';
+import { Position } from './position.js';
 
 /** Most frequent player name across imported games, if it appears in most of them. */
 export function detectIdentity(lines = []) {
@@ -54,14 +54,12 @@ export function contextOf(lines, rootFen, key, limit = 400) {
   let checked = 0;
   for (const line of lines) {
     if (++checked > limit) break;
-    const chess = new Chess(line.fen || rootFen), sans = [];
-    if (positionKey(chess.fen()) === key) return { fen: chess.fen(), sans, start: line.fen || rootFen, ucis: [] };
-    const ucis = [];
+    const start = line.fen || rootFen, position = new Position(start), sans = [], ucis = [];
+    if (position.key() === key) return { fen: position.fen(), sans, start, ucis };
     for (const uci of line.moves) {
-      let m;
-      try { m = chess.move({ from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] }); } catch { break; }
-      sans.push(m.san); ucis.push(uci);
-      if (positionKey(chess.fen()) === key) return { fen: chess.fen(), sans, start: line.fen || rootFen, ucis };
+      try { sans.push(position.move(uci).san); } catch { break; }
+      ucis.push(uci);
+      if (position.key() === key) return { fen: position.fen(), sans, start, ucis };
     }
   }
   return null;
