@@ -50,7 +50,7 @@ let db, board = null, routed = false, returning = false, stale = false, shown = 
 const openStore = () => new Promise((resolve, reject) => { const req = indexedDB.open('repertoire-forge', 1); req.onupgradeneeded = () => req.result.createObjectStore('state'); req.onsuccess = () => resolve(req.result); req.onerror = () => reject(req.error); });
 /** What an ordinary change can touch. The games and the look-ups are stored apart. */
 const everyday = () => ({ draft: state.draft, cards: state.cards, mistakes: state.mistakes, settings: state.settings, source: state.source, dismissed: state.dismissed, dismissedPositions: state.dismissedPositions, archive: state.archive, profile: state.profile,
-  reviewLog: state.reviewLog.slice(-5000), grownAt: state.grownAt, grownGames: state.grownGames, exportOptions: state.exportOptions, backupAt: state.backupAt, unfinished: state.unfinished });
+  reviewLog: state.reviewLog.slice(-5000), grownAt: state.grownAt, grownGames: state.grownGames, exportOptions: state.exportOptions, backupAt: state.backupAt, unfinished: state.unfinished, reforge: state.reforge });
 // The workspace is stored as three records so that everyday saves stay small: `workspace` (cards, review
 // log, settings: written on every change), `graphs` (the games and the repertoire) and `caches` (engine
 // and opening look-ups). The last two are rewritten only when their fingerprint changes; a fingerprint is
@@ -863,7 +863,7 @@ function settingsDialog() {
         ${num('depth', 'Stockfish depth', 4, 20, 1, 'Higher is slower and more accurate.')}
         ${num('mistakeCp', 'Mistake threshold (centipawns)', 1, 500, 1, '100 centipawns = 1 pawn. Moves that lose more than this count as mistakes.')}
         <label>Skip the first moves<input name="skipMoves" type="number" min="0" max="40" step="1" value="${Math.ceil(s.skipPlies / 2)}" required><small>Moves of each game accepted without an engine check: 0 checks everything, 5 starts at move 6. Saves time on openings you trust; mistakes inside the skipped moves are not found.</small></label>
-        <label>Opening reference<select id="theory-source" name="source">${[['masters', 'Lichess Masters'], ['lichess', 'Lichess 2200+ players'], ['book', 'Your own book PGN'], ['none', 'None (engine only)']].map(([k, l]) => `<option value="${k}" ${state.source === k ? 'selected' : ''}>${l}</option>`).join('')}</select><small>Stockfish judges first. A move it rejects still counts as sound if the reference shows it is well known and scores normally.</small></label>
+        <label>Opening reference<select id="theory-source" name="source">${[['masters', 'Lichess Masters'], ['lichess', 'Lichess 2200+ players'], ['book', 'Your own book PGN'], ['none', 'None (engine only)']].map(([k, l]) => `<option value="${k}" ${state.source === k ? 'selected' : ''}>${l}</option>`).join('')}</select><small>Stockfish judges first. A move it rejects still counts as sound if the reference shows it is well known and scores normally. With your own book it is enough that your move is in it.</small></label>
         <label class="file-line">${icon('book')}<span>${state.book ? `${state.book.games} book games loaded` : 'Import a book PGN'}</span><input type="file" id="book-file" accept=".pgn,.txt" class="sr-only"></label>
         <label>Maia rating<select name="maiaRating">${ratingOptions()}</select><small>Maia-2 groups ratings from 2000 upward. Choose 2100–2800 for individual Maia-3 predictions. Both players use the selected rating.</small></label>
         <details><summary>More analysis options</summary><div class="form-grid">
@@ -1035,12 +1035,12 @@ async function importText(text, isBook = false, duringTask = false) {
     if (result.games <= (isBook ? 0 : before.games)) { if (!isBook && !result.warnings?.length) { notify('No new games: duplicates skipped.'); return false; } throw new Error(`No valid new games found. ${result.warnings?.at(-1) || 'Check the PGN notation.'}`); }
     const archive = new Archive(result);
     let identity = '';
-    if (isBook) state.book = archive;
+    if (isBook) recut({ book: archive, source: 'book' });
     else { state.sourceGraph = archive; if (!state.cards.length) state.graph = archive; identity = adoptIdentity(archive); }
     state.draft = isBook ? state.draft : '';
     contextCache.clear(); state.revision++;
     await commit();
-    notify(isBook ? `Book loaded: ${plural(result.games, 'game')}.` : `Added ${plural(result.games - before.games, 'game')}.${result.warnings?.length ? ` ${result.warnings.length} skipped.` : ''}${identity} Analyse them to grow your repertoire.`);
+    notify(isBook ? `Book loaded: ${plural(result.games, 'game')}. It is your opening reference now.${state.reforge ? ' Analyse again on Home to apply it to your repertoire.' : ''}` : `Added ${plural(result.games - before.games, 'game')}.${result.warnings?.length ? ` ${result.warnings.length} skipped.` : ''}${identity} Analyse them to grow your repertoire.`);
     return true;
   } catch (e) { notify(signal?.aborted ? 'Cancelled. No games were added.' : `Import failed: ${e.message}`, true); }
 }
@@ -1101,7 +1101,7 @@ document.addEventListener('visibilitychange', () => { if (document.hidden && !oc
 function bookTheory(fen) {
   const node = state.book?.nodes[positionKey(fen)];
   const moves = (node?.edges || []).map(e => ({ ...e, white: e.white || 0, draws: e.draws || 0, black: e.black || 0 }));
-  return { source: 'User PGN results', white: moves.reduce((n, m) => n + m.white, 0), draws: moves.reduce((n, m) => n + m.draws, 0), black: moves.reduce((n, m) => n + m.black, 0), moves };
+  return { source: 'User PGN results', book: true, white: moves.reduce((n, m) => n + m.white, 0), draws: moves.reduce((n, m) => n + m.draws, 0), black: moves.reduce((n, m) => n + m.black, 0), moves };
 }
 /** What an online reference has on a position: as remembered, or by asking. */
 async function reference(fen, source, signal) {
@@ -1112,15 +1112,25 @@ async function reference(fen, source, signal) {
   }
   return answers[key];
 }
+/** The repertoire is cut by these: until the next analysis it still reflects the old values. */
+const cutBy = () => [state.source, state.source === 'book' && state.book, ...['username', 'trainSide', 'mistakeCp', 'depth', 'maxPly', 'skipPlies', 'theoryPlies', 'minTheoryGames', 'maxTheoryDrop'].map(k => state.settings[k])];
+/** Change them; true if that leaves the repertoire out of date. */
+function recut(changes) {
+  const before = cutBy();
+  Object.assign(state, changes);
+  const outdated = state.cards.length > 0 && !unchanged(before, cutBy());
+  state.reforge ||= outdated;
+  return outdated;
+}
 /** What has been learnt of a card. */
 const learnt = ({ due, interval, ease, repetitions, lapses, reviewed }) => ({ due, interval, ease, repetitions, lapses, reviewed });
 /** Take over what an analysis found. What has been learnt stays with its move, and the user where they are. */
-function adopt({ graph, cards, mistakes, stats }, games) {
+function adopt({ graph, cards, mistakes, stats }, games, cut) {
   const old = new Map(state.cards.map(c => [c.id, c])), training = state.view === 'train' ? currentReview() : null;
   state.cards = cards.map(c => { const o = old.get(c.id); old.delete(c.id); return o?.uci === c.uci ? { ...c, ...learnt(o) } : c; });
   // The cards of games that have to wait stay, or all that has been learnt of them would be lost.
   if (stats.pending) state.cards.push(...old.values());
-  Object.assign(state, { graph, mistakes, grownAt: Date.now(), grownGames: games, reforge: false, unfinished: stats.pending, revision: state.revision + 1 });
+  Object.assign(state, { graph, mistakes, grownAt: Date.now(), grownGames: games, reforge: !unchanged(cut, cutBy()), unfinished: stats.pending, revision: state.revision + 1 });
   contextCache.clear(); clampPath();
   const stays = card => state.cards.some(c => c.id === card?.id && c.uci === card.uci);
   if (stays(training)) state.reviewId = training.id; else Object.assign(state, { reviewId: null, answer: null, hint: false });
@@ -1135,7 +1145,7 @@ async function grow() {
   const source = state.sourceGraph || state.graph;
   if (!source.games) return;
   await backgroundTask(FORGING, async signal => {
-    const ref = state.source, online = ref === 'masters' || ref === 'lichess', finished = state.cards.length > 0 && !state.unfinished, cache = state.analysisCache;
+    const ref = state.source, online = ref === 'masters' || ref === 'lichess', cut = cutBy(), finished = state.cards.length > 0 && !state.unfinished, cache = state.analysisCache;
     if (ref === 'book') {
       if (!state.book) throw new Error('No book loaded. Import a book PGN in Settings or choose another opening reference.');
       await state.book.wake(signal);
@@ -1148,7 +1158,7 @@ async function grow() {
     do {
       if (enquiry.open) {
         // What is settled of a first repertoire can be used while the last answers come in.
-        if (!finished) { adopt(result, source.games); refresh(); save(); }
+        if (!finished) { adopt(result, source.games, cut); refresh(); save(); }
         await Promise.race([enquiry.settled(), sleep(60000, signal)]);
       }
       const before = analyzed, again = Boolean(result);
@@ -1166,7 +1176,7 @@ async function grow() {
       analyzed += result.stats.analyzed;
     } while (result.stats.pending && (enquiry.open || enquiry.heard > heard));
     const { pending, yourMistakes, opponentMistakes } = result.stats, { failure } = enquiry;
-    if (!finished || !failure) { adopt(result, source.games); await save(); navigator.storage?.persist?.().catch(() => {}); }
+    if (!finished || !failure) { adopt(result, source.games, cut); await save(); navigator.storage?.persist?.().catch(() => {}); }
     if (failure) throw new Error(`${failure.message.replace(/\.?$/, '.')} ${finished ? 'Your repertoire is unchanged: try again' : `${plural(pending, 'game')} still to finish: continue on Home`} later, or choose another opening reference in Settings.`);
     notify(`${pending ? `Paused after ${analyzed.toLocaleString()} new positions: ${plural(pending, 'game')} still to finish. Analyse again to continue where it stopped. So far` : 'Repertoire ready'}: ${state.cards.length} positions, ${yourMistakes} of your mistakes and ${opponentMistakes} opponent slips found.`);
   });
@@ -1263,7 +1273,7 @@ async function inspect(kind) {
   await task(kind === 'evaluate' ? 'Stockfish' : 'Opening database', async signal => {
     const result = { ...(state.inspection?.key === key ? state.inspection : { key }) };
     if (kind === 'evaluate') result.analysis = await (await engine(signal)).evaluate(fen, { ...state.settings, multiPV: 3, single: true });
-    else if (state.source === 'book') { if (!state.book) throw new Error('Theory unavailable: no book loaded.'); const node = state.book.nodes[key]; result.theory = { userBook: true, total: node?.edges.reduce((s, e) => s + e.count, 0) || 0, moves: node?.edges || [] }; }
+    else if (state.source === 'book') { if (!state.book) throw new Error('Theory unavailable: no book loaded.'); await state.book.wake(signal); const node = state.book.nodes[key]; result.theory = { userBook: true, total: node?.edges.reduce((s, e) => s + e.count, 0) || 0, moves: node?.edges || [] }; }
     else { if (state.source === 'none') throw new Error('No opening reference selected. Choose one in Settings.'); result.theory = await reference(fen, state.source, signal); }
     if (!signal.aborted) state.inspection = result;
   });
@@ -1301,8 +1311,8 @@ function workspace(data, settings, deep = true) {
     graph, sourceGraph: archive, cards, book: data.book ? new Archive(data.book) : null, settings: profile && !merged.username ? { ...merged, username: profile.username } : merged,
     source: ['masters', 'lichess', 'book', 'none'].includes(data.source) ? data.source : 'masters', mistakes, profile, reviewLog: cleanLog(data.reviewLog),
     grownAt: Number(data.grownAt) || 0, grownGames: Number.isInteger(data.grownGames) ? data.grownGames : cards.length ? source.games : 0,
-    exportOptions: cleanExportOptions(data.exportOptions), backupAt: Number(data.backupAt) || 0, unfinished: Number(data.unfinished) || 0,
-    path: [], inspection: null, cram: null, session: { done: 0, right: 0 }, reviewId: null, answer: null, undo: null, hint: false, drill: null, tree: 'all', flipped: false, reforge: false, revision: state.revision + 1 };
+    exportOptions: cleanExportOptions(data.exportOptions), backupAt: Number(data.backupAt) || 0, unfinished: Number(data.unfinished) || 0, reforge: Boolean(data.reforge),
+    path: [], inspection: null, cram: null, session: { done: 0, right: 0 }, reviewId: null, answer: null, undo: null, hint: false, drill: null, tree: 'all', flipped: false, revision: state.revision + 1 };
 }
 async function restore(file) {
   if (occupied()) return;
@@ -1439,14 +1449,9 @@ const SUBMITS = {
   'connect-form': form => { const d = new FormData(form); importRemote({ platform: d.get('platform'), username: String(d.get('username')).trim() }); },
   'settings-form': async form => {
     try {
-      const values = Object.fromEntries(new FormData(form));
-      const before = state.settings, was = state.source;
-      state.settings = boundedSettings({ ...values, skipPlies: 2 * Number(values.skipMoves), theme: values.theme || before.theme, boardTheme: values.boardTheme || before.boardTheme });
+      const values = Object.fromEntries(new FormData(form)), before = state.settings;
+      const outdated = recut({ source: values.source, settings: boundedSettings({ ...values, skipPlies: 2 * Number(values.skipMoves), theme: values.theme || before.theme, boardTheme: values.boardTheme || before.boardTheme }) });
       if (before.maiaRating !== state.settings.maiaRating && state.inspection) delete state.inspection.maia;
-      state.source = values.source;
-      // The repertoire is cut by these: until the next analysis it still reflects the old values.
-      const outdated = state.cards.length > 0 && (was !== state.source || ['username', 'trainSide', 'mistakeCp', 'depth', 'maxPly', 'skipPlies', 'theoryPlies', 'minTheoryGames', 'maxTheoryDrop'].some(k => before[k] !== state.settings[k]));
-      state.reforge ||= outdated;
       await commit(); notify(outdated ? 'Settings saved. Analyse again on Home to apply them to your repertoire.' : 'Settings saved.');
     } catch (error) { notify(error.message, true); }
   },

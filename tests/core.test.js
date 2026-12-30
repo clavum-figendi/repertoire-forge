@@ -259,3 +259,14 @@ test('a reference that takes time is asked only about moves the engine rejects, 
   const plain = r => ({ lines: r.graph.lines, mistakes: r.mistakes, cards: r.cards.map(({ source, due, ...c }) => c) });
   assert.deepEqual(plain(last), plain(before));
 });
+test('a move of yours counts as theory when it is in your book, even if the book has no results', async () => {
+  const book = async fen => ({ book: true, ...wellKnown(), white: 0, draws: 0, black: 0, moves: ['f2f4', 'e5f4'].map(uci => ({ uci, white: 0, draws: 0, black: 0 })).filter(m => new Chess(fen).moves({ verbose: true }).some(x => x.from + x.to === m.uci)) });
+  const g = importPgn('[White "Me"]\n[Black "Opp"]\n\n1. e4 e5 2. f4 exf4 *\n\n[White "Opp"]\n[Black "Me"]\n\n1. e4 e5 2. f4 *');
+  const evaluate = table({ [keyAfter('e4','e5','f4')]: 60, [keyAfter('e4','e5','f4','exf4')]: 60 });
+  const r = await backsolve(g, { settings: { username: 'me' }, evaluate, theory: book });
+  assert.equal(r.cards.find(c => c.id === keyAfter('e4','e5')).source, 'theory');
+  assert.deepEqual(r.mistakes.map(m => [m.san, m.by]), [['exf4', 'opponent'], ['f4', 'opponent']], 'what an opponent does still has to stand up to the engine');
+  // A book that does have results is read like any database.
+  const results = async fen => { const { moves } = await book(fen); return { ...wellKnown(), book: true, moves }; };
+  assert.equal((await backsolve(g, { settings: { username: 'me' }, evaluate, theory: results })).stats.yourMistakes, 1);
+});

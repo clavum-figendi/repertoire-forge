@@ -1,9 +1,11 @@
 import { test, expect } from '@playwright/test';
 
+const game = (white, black, moves) => `[White "${white}"]\n[Black "${black}"]\n[Result "1-0"]\n\n${moves} 1-0`;
 /** Opens the app with a stand-in for the opening explorer; returns the positions it is asked about. */
 async function open(page, answer) {
   const asked = [];
   await page.route('https://explorer.lichess.ovh/**', async route => { asked.push(new URL(route.request().url()).searchParams.get('fen')); await answer(route); });
+  page.on('dialog', dialog => dialog.accept());
   await page.goto('/'); await page.waitForFunction(() => window.__forgeReady);
   return asked;
 }
@@ -11,6 +13,13 @@ async function settings(page, values) {
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   for (const [name, value] of Object.entries(values)) { const field = page.locator(`#settings-form [name="${name}"]`); await (name === 'source' ? field.selectOption(value) : field.fill(String(value))); }
   await page.getByRole('button', { name: 'Save', exact: true }).click();
+}
+async function add(page, ...games) {
+  await page.locator('.nav [data-view="games"]').click();
+  await page.locator('#pgn').fill(games.join('\n\n'));
+  await page.getByRole('button', { name: 'Add games' }).click();
+  await expect(page.locator('#notification')).toContainText('Added');
+  await page.locator('.nav [data-view="home"]').click();
 }
 const analyse = page => page.locator('.grow [data-action="grow"]').click();
 const finished = page => expect(page.locator('.taskbar')).toHaveCount(0, { timeout: 60000 });
@@ -63,5 +72,21 @@ test('without the reference the settled games are kept, and a finished repertoir
   // From here on it is outdated, not unfinished: the next attempt may fail without touching it.
   await settings(page, { source: 'lichess' }); await analyse(page); await finished(page);
   await expect(page.getByRole('alert')).toContainText(/Theory unavailable \(lichess\).*Your repertoire is unchanged/);
+  await page.reload(); await page.waitForFunction(() => window.__forgeReady);
   await expect(heading(page)).toHaveText('Repertoire out of date'); expect(await page.locator('.sides').innerText()).toBe(known);
+});
+
+test('a book becomes the opening reference and makes its moves yours', async ({ page }) => {
+  await open(page, route => route.abort());
+  await add(page, game('Me', 'A', '1. e4 e5 2. Ke2 Nf6'), game('Me', 'B', '1. e4 c5 2. Nf3'));
+  await settings(page, { source: 'none', depth: 8 }); await analyse(page); await finished(page);
+  const explore = async () => { await page.locator('.nav [data-view="repertoire"]').click(); await page.keyboard.press('ArrowRight'); await page.locator('.replies button', { hasText: 'e5' }).click(); };
+  await explore(); await expect(page.locator('.your-move')).toContainText('You played Ke2');
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.locator('#book-file').setInputFiles({ name: 'book.pgn', mimeType: 'text/plain', buffer: Buffer.from('1. e4 e5 2. Ke2 *') });
+  await expect(page.locator('#notification')).toContainText('Book loaded: 1 game. It is your opening reference now. Analyse again');
+  await page.reload(); await page.waitForFunction(() => window.__forgeReady);
+  await page.locator('.nav [data-view="home"]').click(); await expect(heading(page)).toHaveText('Repertoire out of date');
+  await analyse(page); await finished(page);
+  await explore(); await expect(page.locator('.your-move')).toContainText('Book move, played in 1 game');
 });

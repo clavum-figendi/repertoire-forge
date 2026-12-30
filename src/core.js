@@ -290,12 +290,14 @@ export function sourceLines(graph, maxPly = 512) {
   walk(graph.root, [], new Set(), graph.nodes[graph.root].fen);
   return lines;
 }
-/** Does the reference vouch for this move? */
-function vouched(data, uci, turn, settings) {
+/** Does the reference vouch for this move? `mine`: it is a move of the reader's, not of an opponent. */
+function vouched(data, uci, turn, settings, mine) {
   const total = entry => entry.white + entry.draws + entry.black;
   if (!data || !Array.isArray(data.moves) || !['white','draws','black'].every(k => Number.isFinite(data[k]) && data[k] >= 0)) throw new Error('Invalid theory response');
   const candidate = data.moves.find(m => m.uci === uci);
   if (!candidate || !['white','draws','black'].every(k=>Number.isFinite(candidate[k]) && candidate[k]>=0)) return false;
+  // Few books come with results. Where yours has too little to compare, it is enough that you put your move there.
+  if (data.book && mine && total(data) < settings.minTheoryGames) return true;
   if (total(data) < settings.minTheoryGames || total(candidate) < settings.minTheoryGames) return false;
   const expected = entry => (entry[turn === 'w' ? 'white' : 'black'] + entry.draws / 2) / total(entry);
   return expected(data) - expected(candidate) <= settings.maxTheoryDrop;
@@ -392,7 +394,7 @@ export async function backsolve(input, { settings = {}, evaluate, theory, ask, o
         onCacheChange?.();
       }
       if (opening && (theory || known)) {
-        const skip = vouched(known, uci, turn, s);
+        const skip = vouched(known, uci, turn, s, mine !== false);
         if (annotate) node(output, fen, key).theory = known;
         if (skip) { const played = play(); resultLine.moves.push(played); stats.theorySkipped++; if (trained) record(from, played, true, { theory: true }); continue; }
       }

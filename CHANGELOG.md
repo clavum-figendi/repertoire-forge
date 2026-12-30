@@ -39,6 +39,8 @@
 - An analysis that ends in the background leaves you where you are: the card you are answering, the last grade to undo and the position in the explorer stay. It used to start all of them over.
 - A paused analysis keeps the cards of games it has not finished, with their review progress. Games that wait are marked "unfinished" in Games.
 - *Opening database* answers from what is remembered, also offline. Verdicts and look-ups are stored once, no longer a second time with every position of the repertoire.
+- **Your own book PGN works.** It was read like a database, so a move needed 20 games with results behind it and an ordinary book did nothing. Now it is enough that your move is in the book; opponents' moves still have to stand up to Stockfish. Importing a book makes it the opening reference.
+- "Repertoire out of date" is still there after a reload, and also comes up when a book is replaced or a setting changes while an analysis runs.
 
 ## 0.4.0
 
