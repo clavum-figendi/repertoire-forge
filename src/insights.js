@@ -15,6 +15,8 @@ export function detectIdentity(lines = []) {
   return best && games.size >= 2 && best.count / games.size >= 0.6 ? { name: best.name, share: best.count / games.size, games: games.size } : null;
 }
 
+/** How many games a line stands for. One added by hand is none; a branch of the consolidated tree has them counted. */
+export const gamesIn = line => line.count ?? (line.manual ? 0 : 1);
 /** Lines the user played with a colour (all lines when the user is unknown). */
 export function linesForSide(lines = [], side, username = '') {
   const user = username.trim().toLowerCase();

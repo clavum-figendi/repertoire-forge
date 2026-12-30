@@ -14,7 +14,7 @@ import { paint } from './dom.js';
 import { wdlPercentages, variationText } from './analysis-display.js';
 import { cleanDismissals, recallCards, mistakePosition, positionAfter, buildContextIndex, selectMistakes, archiveOptions } from './repertoire-management.js';
 import { DEFAULTS, EXPORT_DEFAULTS, BOARD_THEMES, validateGraph, validateGraphGently, validateCards, cleanMistakes, cleanCache, cleanTheory, cleanLog, cleanExportOptions, boundedSettings, cleanProfile } from './validate.js';
-import { detectIdentity, linesForSide, trainingQueue, intervalPreview, moveText, streak, coverage, dayKey, reviewSummary, openingStats, dueForecast, slipsByMove, hardestCards } from './insights.js';
+import { detectIdentity, gamesIn, linesForSide, trainingQueue, intervalPreview, moveText, streak, coverage, dayKey, reviewSummary, openingStats, dueForecast, slipsByMove, hardestCards } from './insights.js';
 import './style.css';
 
 const dismissalPositions = (data, cleaned) => {
@@ -162,11 +162,12 @@ function continuations() {
   for (const line of sideLines()) {
     if (!ucis.every((u, i) => line.moves[i] === u) || line.moves.length <= ucis.length) continue;
     const uci = line.moves[ucis.length];
-    const entry = counts.get(uci) || { uci, count: 0, refutation: false, mistake: false, manual: false };
-    entry.count += line.count || 1;
+    const entry = counts.get(uci) || { uci, count: 0, refutation: false, mistake: false, manual: true };
+    entry.count += gamesIn(line);
     if (line.mistakePly === ucis.length) entry.mistake = line.mistakeBy || true;
     if (line.mistakePly === ucis.length - 1) entry.refutation = true;
-    if (line.manual) entry.manual = true;
+    // Of a line added by hand, the moves of games are not the addition, and neither is the engine's reply.
+    entry.manual &&= Boolean(line.manual) && !entry.refutation;
     counts.set(uci, entry);
   }
   const node = explored().nodes[currentKey()];
@@ -592,7 +593,7 @@ function viewRepertoire() {
         ${edges.length ? `<ul class="replies">${edges.map(e => {
     const m = compact ? null : mm.get(currentKey() + ':' + e.uci);
     const tags = [e.refutation ? `<span class="tag good">${mine ? 'punishes' : 'refutes'}</span>` : '', m ? `<span class="tag bad">${m.by === 'you' ? 'your mistake' : 'mistake'} −${(Math.min(m.loss, 9999) / 100).toFixed(1)}</span>` : '', e.manual ? '<span class="tag">added</span>' : '', card?.uci === e.uci && mine ? `<span class="tag good">repertoire</span>` : ''].join('');
-    return `<li><button type="button" data-to="${esc(e.to)}"><b>${esc(e.san)}</b><span class="freq"><i style="width:${(100 * e.count / total).toFixed(0)}%"></i></span><small>${e.count}×</small>${tags}</button>${e.manual ? `<button type="button" class="ghost-icon" data-remove-move="${esc(e.uci)}" aria-label="Remove ${esc(e.san)}" title="Remove this added move" ${occupied() ? 'disabled' : ''}>${icon('trash')}</button>` : ''}</li>`;
+    return `<li><button type="button" data-to="${esc(e.to)}"><b>${esc(e.san)}</b><span class="freq"><i style="width:${(100 * e.count / total).toFixed(0)}%"></i></span><small>${e.count ? e.count + '×' : ''}</small>${tags}</button>${e.manual ? `<button type="button" class="ghost-icon" data-remove-move="${esc(e.uci)}" aria-label="Remove ${esc(e.san)}" title="Remove this added move" ${occupied() ? 'disabled' : ''}>${icon('trash')}</button>` : ''}</li>`;
   }).join('')}</ul>` : `<p class="muted">${compact ? (ucis.length ? 'End of this branch.' : state.cards.length ? 'No correct lines for this colour yet.' : 'Analyse your games to build the consolidated tree.') : `${state.cards.length ? 'End of this line.' : 'Nothing analysed yet.'} Play a move on the board to add your own.`}</p>`}
         ${compact ? `<p class="fine">${plural(stats.cut, 'game')} stopped before an opponent’s mistake. This view is read-only: switch to All lines to add moves, or export it as PGN.</p>${wholeTree() ? `<details class="outline" ${state.outline ? 'open' : ''}><summary>${icon('repertoire')}Whole tree</summary><div class="outline-body" data-live></div></details>` : ''}` : ''}
         <details class="deeper" ${state.inspection || state.task === 'Maia' && state.busy ? 'open' : ''}>
@@ -647,7 +648,7 @@ function yourMoveBlock(card) {
   return `<div class="your-move kind-${kind}">
     <span class="label">${kind === 'fix' ? 'Fix' : kind === 'punish' ? 'Punish' : 'Your move'}</span>
     <b class="san">${esc(card.san)}</b>
-    <p>${kind === 'fix' ? `You played <span class="tag bad">${esc(card.playedSan || '?')}</span>${card.loss ? `, losing ${(card.loss / 100).toFixed(1)}` : ''}. Stockfish’s choice replaces it.` : kind === 'punish' ? 'Your opponent just erred. This is the move that makes them pay.' : `${card.source === 'theory' ? 'Book move' : 'Your own move'}${card.seen ? `, played in ${card.seen} game${card.seen === 1 ? '' : 's'}` : ''}.`}</p>
+    <p>${kind === 'fix' ? `You played <span class="tag bad">${esc(card.playedSan || '?')}</span>${card.loss ? `, losing ${(card.loss / 100).toFixed(1)}` : ''}. Stockfish’s choice replaces it.` : kind === 'punish' ? 'Your opponent just erred. This is the move that makes them pay.' : `${{ theory: 'Book move.', added: 'Added by you.' }[card.source] || 'Your own move.'}${card.seen ? ` You reached this in ${plural(card.seen, 'game')}.` : ''}`}</p>
   </div>`;
 }
 const maiaRating = () => state.settings.maiaRating || MAIA_RATING;
@@ -744,7 +745,7 @@ function reviewMarkup() {
           <p class="line" title="${esc(line)}">${line ? esc(line) : 'Starting position'}</p>
           ${!a ? `<p>${kind === 'fix' ? `You used to play <span class="tag bad">${esc(c.playedSan || '?')}</span> here.` : kind === 'punish' ? 'Your opponent just made a mistake.' : c.seen ? `You reached this in ${c.seen} game${c.seen === 1 ? '' : 's'}.` : ''} Play your move on the board.</p><div class="row"><button type="button" class="link" data-action="reveal">Show answer</button><button type="button" class="link" data-action="hint" ${state.hint ? 'disabled' : ''}>${icon('bulb')}Hint</button></div>`
     : `<div class="answer-line">${a.correct ? icon('check', 'ok') : a.revealed ? icon('eye', 'ok') : icon('x', 'no')}<span>${a.correct || a.revealed ? '' : `You played <b>${esc(a.san)}</b>. `}The move is <b class="san">${esc(c.san)}</b>.</span></div>
-          <p class="fine">${c.source === 'theory' ? 'Book move you play.' : c.source === 'your games' ? 'Your own move from your games.' : `Stockfish’s move${c.loss ? `; ${esc(c.playedSan)} lost ${(c.loss / 100).toFixed(1)} pawns` : ''}.`} <button type="button" class="link" data-open-key="${esc(c.id)}">Open in Repertoire</button></p>
+          <p class="fine">${{ theory: 'Book move you play.', added: 'A move you added.', 'your games': 'Your own move from your games.' }[c.source] || `Stockfish’s move${c.loss ? `; ${esc(c.playedSan)} lost ${(c.loss / 100).toFixed(1)} pawns` : ''}.`} <button type="button" class="link" data-open-key="${esc(c.id)}">Open in Repertoire</button></p>
           ${cram ? `<div class="grades two" role="group" aria-label="What next?"><button type="button" data-grade="again" class="grade-again"><b>Repeat</b><small>later this round</small><kbd>1</kbd></button><button type="button" data-grade="good" class="grade-good"><b>Next</b><small>schedule unchanged</small><kbd>2</kbd></button></div>` : `<div class="grades" role="group" aria-label="How well did you know it?">${['again', 'hard', 'good', 'easy'].map((g, i) => `<button type="button" data-grade="${g}" class="grade-${g}"><b>${g[0].toUpperCase() + g.slice(1)}</b><small>${esc(preview[g])}</small><kbd>${i + 1}</kbd></button>`).join('')}</div>`}`}
         </div>
         ${focus}
@@ -974,7 +975,7 @@ async function removeOwnMove(uci) {
     const key = currentKey(), san = sanOf(currentFen(), uci);
     state.graph = removeMove(state.graph, key, uci);
     state.sourceGraph = state.sourceGraph?.without(key, uci);
-    state.inspection = null;
+    state.inspection = null; state.reforge = state.cards.length > 0;
     await commit();
     notify(`Removed ${san}.`);
   } catch (e) { notify(e.message, true); }

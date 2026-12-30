@@ -1,4 +1,5 @@
 import {Position} from './position.js';
+import {gamesIn} from './insights.js';
 
 export function boardFlipped(view, recallTurn, preference, drillSide) {
   if (view === 'Memorize' && recallTurn) return recallTurn === 'b';
@@ -22,9 +23,10 @@ export function drillChoices(session) {
   for (const line of replies.length ? replies : candidates) {
     const uci = line.moves[ply];
     const previous = choices.get(uci);
-    choices.set(uci,{uci,weight:(previous?.weight||0)+(line.count||1),refutation:replies.length>0});
+    choices.set(uci,{uci,weight:(previous?.weight||0)+gamesIn(line),refutation:replies.length>0});
   }
-  return [...choices.values()];
+  // A reply that only you added comes up as if it had been met once.
+  return Array.from(choices.values(), choice => ({...choice,weight:choice.weight||1}));
 }
 
 export function advanceDrill(session, uci) {

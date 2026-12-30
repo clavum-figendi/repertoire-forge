@@ -11,7 +11,7 @@ A chess repertoire grown from the games you actually play. Import your Lichess o
 1. **Import.** Enter your Lichess or Chess.com username (public games, no password) or paste/upload PGN. Your username tells Forge which side of each game is yours; for PGN it is detected from the player who appears in most games. *Sync new games* fetches only what is new.
 2. **Analyse.** Each game is followed until its first mistake by either side (a move losing more than the threshold, 0.25 pawn by default). Bundled Stockfish 17.1 is the judge. An opening move it rejects still stands if it is well-known theory (Lichess Masters or 2200+ statistics, or your own book PGN). Only those moves are looked up, in the background, and you can train on what is settled before the last answers are in. Results are remembered, so a growing archive only analyses new positions.
 3. **Your repertoire.** For every position where you were to move:
-   - **Your move:** the move you played, if it was sound (your most frequent sound choice wins). Your style stays yours.
+   - **Your move:** the move you played, if it was sound (your most frequent sound choice wins, and a move you added by hand goes before it). Your style stays yours.
    - **Fix:** Stockfish's move, where you erred. The move you used to play is shown so you can unlearn it.
    - **Punish:** after an opponent's mistake, the move that makes them pay.
 4. **Leaks.** Your recurring mistakes ranked by how often they happen times how much they cost, and your opponents' slips with how often you punished or missed them. Every leak opens on the board or goes straight to practice.

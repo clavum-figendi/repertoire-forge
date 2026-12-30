@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {importPgn} from '../src/core.js';
+import {Chess} from 'chess.js';
+import {addMove, importPgn, positionKey} from '../src/core.js';
 import {startDrill, advanceDrill, drillChoices, boardFlipped} from '../src/drill.js';
+const keyAfter=(...moves)=>{const c=new Chess();for(const m of moves)c.move(m);return positionKey(c.fen());};
 
 test('a drill follows actual lines and distinguishes exhaustion from deviation',()=>{
  const g=importPgn('1. Nf3 d5 2. d4 Nf6 *\n\n1. d4 Nf6 2. Nf3 d5 3. g3 *');
@@ -40,4 +42,11 @@ test('card and session orientation follow the player without changing browse pre
  assert.equal(boardFlipped('Memorize',null,true,null),true);
  assert.equal(boardFlipped('Browse','b',false,null),false);
  assert.equal(boardFlipped('Play','w',false,'b'),true);
+});
+
+test('opponents reply as often as in the games: a line added by hand is not one of them',()=>{
+ const g=importPgn('1. e4 e5 2. Nf3 *\n\n1. e4 e5 2. Nc3 *\n\n1. e4 c5 *');
+ const edited=['f1c4','d2d4','f2f4'].reduce((graph,uci)=>addMove(graph,keyAfter('e4','e5'),uci),addMove(g,keyAfter('e4'),'e7e6'));
+ const replies=drillChoices(advanceDrill(startDrill(edited,'w'),'e2e4'));
+ assert.deepEqual(replies.map(({uci,weight})=>[uci,weight]),[['e7e5',2],['c7c5',1],['e7e6',1]]);
 });

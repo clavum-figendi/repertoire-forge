@@ -88,5 +88,31 @@ test('a book becomes the opening reference and makes its moves yours', async ({ 
   await page.reload(); await page.waitForFunction(() => window.__forgeReady);
   await page.locator('.nav [data-view="home"]').click(); await expect(heading(page)).toHaveText('Repertoire out of date');
   await analyse(page); await finished(page);
-  await explore(); await expect(page.locator('.your-move')).toContainText('Book move, played in 1 game');
+  await explore(); await expect(page.locator('.your-move')).toContainText('Book move. You reached this in 1 game.');
+});
+
+test('a move added by hand is the only one marked as added, and counts as no game', async ({ page }) => {
+  await open(page, route => route.abort());
+  await add(page, game('Me', 'A', '1. e4 e5 2. Nf3 Nc6'), game('Me', 'B', '1. e4 c5 2. Nf3 d6'));
+  await settings(page, { source: 'none', depth: 6, mistakeCp: 300 }); await analyse(page); await finished(page);
+  await page.locator('.nav [data-view="repertoire"]').click();
+  await page.keyboard.press('ArrowRight'); await page.locator('.replies button', { hasText: 'e5' }).click();
+  await page.getByRole('button', { name: 'f1 white bishop' }).click(); await page.getByRole('button', { name: 'c4 empty' }).click();
+  await expect(page.locator('#notification')).toContainText('Added Bc4');
+  const rows = async () => (await page.locator('.replies > li').allInnerTexts()).map(text => text.replace(/\s+/g, ' ').trim());
+  const check = async after => {
+    await page.keyboard.press('Home'); expect(await rows()).toEqual(['e4 2× repertoire']);
+    await page.keyboard.press('ArrowRight'); expect(await rows()).toEqual(['e5 1×', 'c5 1×']);
+    await expect(page.locator('[data-remove-move]')).toHaveCount(0);
+    await page.locator('.replies button', { hasText: 'e5' }).click(); expect(await rows()).toEqual(after);
+  };
+  await check(['Nf3 1× repertoire', 'Bc4 added']);
+  // Once the analysis has found it sound, it is the move to train, as it is in the consolidated tree.
+  await page.locator('.nav [data-view="home"]').click(); await analyse(page); await finished(page);
+  await page.locator('.nav [data-view="repertoire"]').click(); await check(['Nf3 1×', 'Bc4 added repertoire']);
+  await expect(page.locator('.your-move')).toContainText('Added by you. You reached this in 1 game.');
+  await page.getByRole('radio', { name: 'Consolidated' }).click(); expect(await rows()).toEqual(['Bc4 1× repertoire']);
+  await page.getByRole('radio', { name: 'All lines' }).click();
+  await page.getByRole('button', { name: 'Remove Bc4' }).click();
+  await expect(page.locator('#notification')).toContainText('Removed Bc4'); expect(await rows()).toEqual(['Nf3 1×']);
 });

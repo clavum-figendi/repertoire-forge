@@ -9,10 +9,10 @@
 // and drops the mistake + refutation endings. Branches always end on a move of yours.
 import { positionKey, linesToPgn } from './core.js';
 import { Position } from './position.js';
-import { linesForSide } from './insights.js';
+import { gamesIn, linesForSide } from './insights.js';
 
 const other = turn => (turn === 'w' ? 'b' : 'w');
-const twig = () => ({ children: new Map(), count: 0 });
+const twig = () => ({ children: new Map(), count: 0, games: 0 });
 
 /**
  * @param graph analysed graph (lines carry `mistakePly`)
@@ -39,13 +39,13 @@ export function consolidate(graph, cards = [], { side = 'w', username = '', minR
   for (const line of lines) {
     const root = line.root || graph.root;
     if (!graph.nodes[root]) continue;
-    const path = [], seen = new Set(), cut = line.mistakePly ?? Infinity;
+    const path = [], seen = new Set(), cut = line.mistakePly ?? Infinity, games = gamesIn(line);
     let key = root, open = true;
     for (let i = 0; i < line.moves.length && open && !seen.has(key); i++) {
       seen.add(key);
       const uci = line.moves[i], mine = turnAt(key) === side, want = mine ? choice.get(key) : undefined;
       if (i >= cut) {
-        if (!mine) stats.cut++;
+        if (!mine) stats.cut += games;
         else if (want && want !== uci) { path.push(want); fixed.add(key); }
         open = false;
       } else if (want && want !== uci) { path.push(want); open = false; }
@@ -58,7 +58,7 @@ export function consolidate(graph, cards = [], { side = 'w', username = '', minR
     if (open && turnAt(key) === side && choice.has(key) && !seen.has(key)) path.push(choice.get(key));
     if (!roots.has(root)) roots.set(root, twig());
     let at = roots.get(root);
-    for (const uci of path) { if (!at.children.has(uci)) at.children.set(uci, twig()); at = at.children.get(uci); at.count++; }
+    for (const uci of path) { if (!at.children.has(uci)) at.children.set(uci, twig()); at = at.children.get(uci); at.count++; at.games += games; }
   }
   stats.fixes = fixed.size;
   const out = { version: 1, root: graph.root, nodes: {}, games: graph.games, warnings: [], lines: [] };
@@ -78,16 +78,16 @@ export function consolidate(graph, cards = [], { side = 'w', username = '', minR
     keep(top, turnAt(root));
     const emit = (at, key, moves) => {
       const node = place(graph.nodes[key]?.fen || out.nodes[key].fen);
-      if (!at.children.size) { if (moves.length) out.lines.push({ root, fen, moves, count: at.count }); return; }
+      if (!at.children.size) { if (moves.length) out.lines.push({ root, fen, moves, count: at.games }); return; }
       if (turnAt(key) === side) decisions.add(key);
-      for (const [uci, child] of [...at.children].sort((a, b) => b[1].count - a[1].count)) {
+      for (const [uci, child] of [...at.children].sort((a, b) => b[1].games - a[1].games)) {
         let edge = node.edges.find(e => e.uci === uci);
         if (!edge) {
           const known = edgeOf(key, uci);
-          if (known) { edge = { uci, san: known.san, to: known.to, count: child.count }; place(graph.nodes[known.to].fen); }
+          if (known) { edge = { uci, san: known.san, to: known.to, count: child.games }; place(graph.nodes[known.to].fen); }
           else {
             const position = new Position(node.fen), { san } = position.move(uci);
-            edge = { uci, san, to: place(position.fen()).key, count: child.count };
+            edge = { uci, san, to: place(position.fen()).key, count: child.games };
           }
           node.edges.push(edge); stats.moves++;
         }

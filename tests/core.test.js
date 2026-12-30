@@ -270,3 +270,10 @@ test('a move of yours counts as theory when it is in your book, even if the book
   const results = async fen => { const { moves } = await book(fen); return { ...wellKnown(), book: true, moves }; };
   assert.equal((await backsolve(g, { settings: { username: 'me' }, evaluate, theory: results })).stats.yourMistakes, 1);
 });
+test('a line added by hand is left out until its last move has been judged', async () => {
+  const g = importPgn('[White "Me"]\n[Black "Opp"]\n\n1. e4 e5 2. Nf3 *'), edited = addMove(g, keyAfter('e4','e5'), 'f1c4');
+  const added = r => r.graph.lines.filter(l => l.manual).map(l => l.moves.at(-1));
+  assert.deepEqual(added(await backsolve(edited, { evaluate: neutral, budget: 4 })), [], 'cut short, it would pass 1...e5 off as the addition');
+  assert.deepEqual(added(await backsolve(edited, { evaluate: neutral, settings: { maxPly: 2 } })), []);
+  assert.deepEqual(added(await backsolve(edited, { evaluate: neutral })), ['f1c4']);
+});

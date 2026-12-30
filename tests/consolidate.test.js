@@ -56,6 +56,13 @@ test('a move added by hand outranks the card until analysis calls it a mistake',
   assert.equal(sequences(consolidate(edited, cards, { side: 'w', username: 'Me' })).length, 2);
 });
 
+test('an added line is kept in the tree but not counted as a game', () => {
+  const { graph, cards } = analysed(), edited = addMove(graph, keyAfter('e4', 'e5', 'Nf3'), 'd7d6'), count = tree => tree.graph.nodes[tree.graph.root].edges.map(e => [e.san, e.count]);
+  const options = { side: 'w', username: 'Me' }, tree = consolidate(edited, [...cards, card(['e4', 'e5', 'Nf3', 'd6'], 'd2d4')], options);
+  assert.deepEqual(count(tree), count(consolidate(graph, cards, options)));
+  assert.deepEqual(tree.graph.lines.map(l => [l.moves[3], l.count]), [['b8c6', 1], ['g8f6', 1], ['d7d6', 0]]);
+});
+
 test('consolidated PGN is legal, wrapped, annotated on request and available one line per game', () => {
   const { graph, cards } = analysed(), date = new Date('2026-12-09T00:00:00Z');
   const { pgn, stats } = repertoirePgn(graph, cards, { username: 'Me', annotate: true, date });

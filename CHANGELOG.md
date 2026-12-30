@@ -40,7 +40,8 @@
 - A paused analysis keeps the cards of games it has not finished, with their review progress. Games that wait are marked "unfinished" in Games.
 - *Opening database* answers from what is remembered, also offline. Verdicts and look-ups are stored once, no longer a second time with every position of the repertoire.
 - **Your own book PGN works.** It was read like a database, so a move needed 20 games with results behind it and an ordinary book did nothing. Now it is enough that your move is in the book; opponents' moves still have to stand up to Stockfish. Importing a book makes it the opening reference.
-- "Repertoire out of date" is still there after a reload, and also comes up when a book is replaced or a setting changes while an analysis runs.
+- "Repertoire out of date" is still there after a reload, and also comes up when a book is replaced, an added move is removed, or a setting changes while an analysis runs.
+- **Moves you add by hand are told apart from your games.** Adding 2.Bc4 also marked 1.e4 e5 as added, counted them as one more game each, and put a trash button beside them that removed the addition further on. Now only the added move carries the mark and the button, and nothing on the way to it counts as a game, whether in the explorer, the consolidated tree, Leaks or line drills. Once an analysis finds the move sound, it is the one to train there, as the consolidated tree already had it.
 
 ## 0.4.0
 

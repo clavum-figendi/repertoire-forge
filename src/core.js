@@ -314,8 +314,10 @@ const PAUSED = Symbol('line has to wait');
  * side); the mistake and its best reply are kept, later moves are pruned.
  * Cards (positions where the trained side is to move) answer with the move *you* played when it
  * was sound (most frequent first), the engine's move when you erred ('fix'), and the punishing
- * move after an opponent's mistake ('punish'). `cache`/`theoryCache` (plain objects) persist
- * analysis between runs so a growing archive only analyses new positions.
+ * move after an opponent's mistake ('punish'). A line added by hand is no game: nothing in it is
+ * counted but the move it was added for, which goes before the moves you played if it is sound.
+ * `cache`/`theoryCache` (plain objects) persist analysis between runs so a growing archive only
+ * analyses new positions.
  *
  * In the first `settings.theoryPlies` plies an opening reference has a say. What it is known to vouch for
  * (`theoryCache`, or `theory`, one that is at hand) is accepted without the engine. One that takes time to
@@ -336,7 +338,7 @@ export async function backsolve(input, { settings = {}, evaluate, theory, ask, o
   output.games = input.games; output.warnings = [...(input.warnings || [])];
   const cache = new Map(), positions = new Map(), mistakes = new Map();
   const stats = { analyzed: 0, reused: 0, theorySkipped: 0, skipped: 0, pending: 0, mistakes: 0, yourMistakes: 0, opponentMistakes: 0, punished: 0, missed: 0, lines: 0, cards: 0, truncated: 0 };
-  let work = 0;
+  let work = 0, additions = 0;
   async function analyze({ key, fen }) {
     abort(signal);
     if (!cache.has(key)) {
@@ -362,29 +364,31 @@ export async function backsolve(input, { settings = {}, evaluate, theory, ask, o
     return evaluation;
   }
   const position = ({ key, fen }) => cached(positions, key, () => ({ key, fen, plays: new Map(), best: null, punish: false, seen: 0 }));
-  function record(at, uci, ok, extra = {}) {
-    const p = position(at), entry = p.plays.get(uci) || { uci, count: 0, ok: true };
-    entry.count++; entry.ok &&= ok; Object.assign(entry, extra); p.plays.set(uci, entry); p.seen++;
-  }
   for (const line of lines) {
     abort(signal);
     const chess = new Position(line.fen || input.nodes[line.root || input.root].fen);
-    const resultLine = {...line, moves:[]}, seen = new Set();
+    const resultLine = {...line, moves:[]}, seen = new Set(), games = line.manual ? 0 : 1;
     const theirs = side => [allowedSide(line, side, s), isUserSide(line, side, s)], sides = { w: theirs('w'), b: theirs('b') };
     for (const k of ['mistakePly', 'mistakeBy', 'mistakeLoss', 'punished', 'pending']) delete resultLine[k];
     let at = place(chess);
-    node(output, at.fen, at.key).visits++;
+    node(output, at.fen, at.key).visits += games;
     try { for (const uci of line.moves.slice(0,s.maxPly)) {
       abort(signal);
       if (++work % 128 === 0) { await pause(); abort(signal); }
       const from = at, { key, fen } = at, ply = resultLine.moves.length, turn = chess.turn();
-      const play = () => { link(output, from, at = step(chess, uci), 1); return at.uci; };
+      const play = () => { link(output, from, at = step(chess, uci), games); return at.uci; };
       if (seen.has(key)) { stats.truncated++; break; }
       seen.add(key);
-      const [trained, mine] = sides[turn];
+      const [trained, mine] = sides[turn], added = line.manual && ply === line.moves.length - 1;
+      const record = (uci, ok, extra) => {
+        const p = position(from), entry = cached(p.plays, uci, () => ({ uci, count: 0, added: 0, ok: true }));
+        p.seen += games; entry.count += games; entry.ok &&= ok;
+        if (added) entry.added = ++additions;
+        Object.assign(entry, extra);
+      };
       if (ply < s.skipPlies) {
         resultLine.moves.push(play()); stats.skipped++;
-        if (trained) record(from, uci, true);
+        if (trained) record(uci, true);
         continue;
       }
       const opening = ply < s.theoryPlies;
@@ -396,31 +400,31 @@ export async function backsolve(input, { settings = {}, evaluate, theory, ask, o
       if (opening && (theory || known)) {
         const skip = vouched(known, uci, turn, s, mine !== false);
         if (annotate) node(output, fen, key).theory = known;
-        if (skip) { const played = play(); resultLine.moves.push(played); stats.theorySkipped++; if (trained) record(from, played, true, { theory: true }); continue; }
+        if (skip) { const played = play(); resultLine.moves.push(played); stats.theorySkipped++; if (trained) record(played, true, { theory: true }); continue; }
       }
       const parent = await analyze(from), played = play(), child = await analyze(at);
       const loss = score(parent) + score(child);
       const mistake = played !== parent.bestMove && loss > s.mistakeCp;
       if (mistake && opening && ask && !known) { ask(fen); throw PAUSED; }
       resultLine.moves.push(played);
-      if (trained) { position(from).best = parent.bestMove; record(from, played, !mistake, mistake ? { loss } : {}); }
+      if (trained) { position(from).best = parent.bestMove; record(played, !mistake, mistake && { loss }); }
       if (mistake) {
-        const you = mine ?? trained;
-        stats.mistakes++; stats[you ? 'yourMistakes' : 'opponentMistakes']++;
+        const you = mine ?? trained, count = added ? 1 : games;
+        stats.mistakes += count; stats[you ? 'yourMistakes' : 'opponentMistakes'] += count;
         Object.assign(resultLine, { mistakePly: ply, mistakeBy: you ? 'you' : 'opponent', mistakeLoss: Math.round(Math.min(loss, 100000)) });
         const id = key + ':' + played;
         const m = mistakes.get(id) || { id, key, fen, uci: played, san: at.san, best: parent.bestMove, bestSan: sanOf(fen, parent.bestMove), loss: Math.round(Math.min(loss, 100000)), by: you ? 'you' : 'opponent', count: 0, punished: 0, missed: 0, games: [] };
-        m.count++; if (line.gameId && m.games.length < 20) m.games.push(line.gameId);
+        m.count += count; if (line.gameId && m.games.length < 20) m.games.push(line.gameId);
         mistakes.set(id, m);
         if (child.bestMove && chess.hasMoves()) {
           const [replyTrained] = sides[chess.turn()], reply = step(chess, child.bestMove);
           m.reply ||= reply.uci; m.replySan ||= reply.san;
-          link(output, at, reply, 1).refutation = true;
+          link(output, at, reply, games).refutation = true;
           resultLine.moves.push(reply.uci);
-          if (replyTrained) { const p = position(at); p.best = child.bestMove; p.punish = p.punish || !you; p.seen++; }
+          if (replyTrained) { const p = position(at); p.best = child.bestMove; p.punish = p.punish || !you; p.seen += games; }
           // Did the player actually punish it? Judge the real reply against the best one.
           const actual = line.moves[ply + 1];
-          if (!you && actual && replyTrained) {
+          if (!you && actual && replyTrained && games) {
             const board = new Position(at.fen);
             const ok = actual === child.bestMove || board.advance(actual) && score(child) + score(await analyze(place(board))) <= s.mistakeCp;
             m[ok ? 'punished' : 'missed']++; stats[ok ? 'punished' : 'missed']++;
@@ -435,18 +439,20 @@ export async function backsolve(input, { settings = {}, evaluate, theory, ask, o
       resultLine.pending = true; stats.pending++;
     }
     if (line.moves.length > s.maxPly) stats.truncated++;
-    output.lines.push(resultLine); stats.lines++;
+    // A line added by hand is there for its last move. Cut before it, it would pass another move off as the added one.
+    if (!line.manual || resultLine.mistakePly !== undefined || resultLine.moves.length >= line.moves.length) output.lines.push(resultLine);
+    stats.lines++;
     onProgress?.({...stats});
   }
   // Position identity is global; lines are the authoritative path provenance.
   // Consumers must traverse lines, not recombine edges, after pruning.
   const cards = [];
   for (const p of positions.values()) {
-    const sound = [...p.plays.values()].filter(x => x.ok).sort((a, b) => b.count - a.count || (a.uci < b.uci ? -1 : 1));
+    const sound = [...p.plays.values()].filter(x => x.ok).sort((a, b) => b.added - a.added || b.count - a.count || (a.uci < b.uci ? -1 : 1));
     const errors = [...p.plays.values()].filter(x => !x.ok).sort((a, b) => b.count - a.count);
     let uci, source, kind;
     if (p.punish && p.best) { uci = p.best; source = 'stockfish'; kind = 'punish'; }
-    else if (sound.length) { uci = sound[0].uci; source = sound[0].theory ? 'theory' : 'your games'; kind = 'move'; }
+    else if (sound.length) { uci = sound[0].uci; source = sound[0].added ? 'added' : sound[0].theory ? 'theory' : 'your games'; kind = 'move'; }
     else if (p.best) { uci = p.best; source = 'stockfish'; kind = 'fix'; }
     else continue;
     const m = new Position(p.fen).move(uci);
