@@ -29,14 +29,18 @@ test('an archive builds the positions it was imported with from its lines alone'
   assert.ok(graph.nodes[graph.lines.at(-1).root], 'a shortened FEN header names a position that exists');
 });
 
-test('what is stored of an archive are its lines; a backup file spells the positions out', () => {
+test('an archive is stored and backed up as its lines; a backup adds the positions they start from', () => {
   const archive = new Archive(importPgn(PGN)), stored = structuredClone(archive);
   assert.deepEqual(Object.keys(stored), ['version', 'root', 'games', 'warnings', 'lines']);
   assert.doesNotThrow(() => validateGraph(structuredClone(stored), { deep: false }));
   assert.doesNotThrow(() => validateGraph(structuredClone(stored)));
   assert.deepEqual(new Archive(stored).nodes, archive.nodes);
-  const backup = JSON.parse(JSON.stringify(archive));
-  assert.doesNotThrow(() => validateGraph(backup)); assert.deepEqual(backup.nodes, archive.nodes);
+  const backup = JSON.parse(JSON.stringify(archive)), starts = [...new Set(archive.lines.map(line => line.root))];
+  assert.ok(starts.length > 1); assert.deepEqual(Object.keys(backup.nodes).sort(), starts.sort(), 'which is what earlier versions check');
+  assert.doesNotThrow(() => validateGraph(backup)); assert.deepEqual(new Archive({ ...backup, nodes: undefined }).nodes, archive.nodes);
+  assert.deepEqual(Object.keys(JSON.parse(JSON.stringify(new Archive(importPgn('')))).nodes), [positionKey(START)]);
+  const renamed = structuredClone(stored); renamed.lines[0].root = 'elsewhere'; validateGraph(renamed);
+  assert.equal(renamed.lines[0].root, archive.lines[0].root, 'a line starts where its FEN says');
   stored.lines[0].moves[1] = 'e2e5';
   assert.throws(() => validateGraph(structuredClone(stored)), /Invalid move/, 'without positions the lines themselves are replayed');
   assert.ok(new Archive(stored).nodes[keyAfter('e4')], 'a damaged line counts up to where it breaks');

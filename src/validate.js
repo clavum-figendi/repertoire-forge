@@ -28,20 +28,32 @@ export async function validateGraphGently(g, onProgress) {
   for (const done of graphChecks(g, true)) { onProgress?.(done); await pause(); }
 }
 export function validateGraph(g, { deep = true } = {}) { for (const done of graphChecks(g, deep)) void done; }
-/** Yields the fraction checked every few thousand positions. */
+/** Yields the fraction checked every now and then. */
 function* graphChecks(g, deep) {
   // An archive is stored without positions: they follow from its lines.
   const known = key => g.nodes ? g.nodes[key] : g.lines && typeof key === 'string';
   if (!g || g.version !== 1 || !known(g.root) || !Number.isInteger(g.games) || g.games < 0) throw new Error('Invalid repertoire graph.');
-  const keys = Object.keys(g.nodes || {}); if (keys.length > 200000) throw new Error('Backup exceeds the 200,000-position limit.');
+  const keys = Object.keys(g.nodes || {}), limited = count => { if (count > 200000) throw new Error('Backup exceeds the 200,000-position limit.'); };
+  limited(keys.length);
   if (g.lines !== undefined && (!Array.isArray(g.lines) || g.lines.length > 100000)) throw new Error('Invalid repertoire lines.');
+  // Only an archive with more moves than that needs its positions told apart.
+  const reached = deep && !g.nodes && g.lines.reduce((sum, line) => sum + 1 + (line?.moves?.length || 0), 0) > 200000 && new Set(); let checked = 0;
   const texts = new Map(), shared = text => { const known = texts.get(text); if (known === undefined) texts.set(text, text); return known ?? text; };
   for (const line of g.lines || []) {
     const packed = typeof line?.moves === 'string';
     if (packed) line.moves = unpackMoves(line.moves);
     if (!line || !known(line.root || g.root) || !Array.isArray(line.moves) || line.moves.length > 2048) throw new Error('Invalid repertoire line.');
     if (!packed) for (let i = 0; i < line.moves.length; i++) if (!(line.moves[i] = sharedUci(line.moves[i]))) throw new Error('Invalid repertoire line.');
-    if (deep) { const position = new Position(line.fen ?? `${line.root || g.root} 0 1`); if (!g.nodes) for (const uci of line.moves) position.move(uci); }
+    if (deep) {
+      const position = new Position(line.fen ?? `${line.root || g.root} 0 1`);
+      if (!g.nodes) {
+        line.root = position.key();
+        if (reached) reached.add(line.root);
+        for (const uci of line.moves) { if (!position.advance(uci)) throw new Error(`Invalid move: ${uci}`); if (reached) reached.add(position.key()); }
+        if (reached) limited(reached.size);
+        if (++checked % 20 === 0) yield checked / g.lines.length;
+      }
+    }
     if (!Number.isInteger(line.mistakePly) || line.mistakePly < 0 || line.mistakePly >= line.moves.length) { delete line.mistakePly; delete line.mistakeBy; }
     if (line.mistakeBy !== undefined && !['you', 'opponent'].includes(line.mistakeBy)) delete line.mistakeBy;
     for (const k of ['opening', 'variation']) line[k] = typeof line[k] === 'string' ? line[k].slice(0,250) : '';
@@ -49,7 +61,6 @@ function* graphChecks(g, deep) {
     for (const k of ['white', 'black', 'result', 'gameId']) if (line[k] !== undefined && typeof line[k] !== 'string') delete line[k];
     for (const k of ['root', 'fen', 'opening', 'variation', 'eco', 'white', 'black', 'result']) if (line[k]) line[k] = shared(line[k]);
   }
-  let checked = 0;
   for (const key of keys) {
     const n = g.nodes[key];
     // Deleting costs an object its compact layout, so only what is there goes.

@@ -47,7 +47,11 @@ export class Archive {
     };
     return new Archive({ ...this, lines: this.lines.filter(line => !line.manual || !plays(line)) });
   }
-  toJSON() { return { ...this, nodes: this.nodes }; }
+  /** So it is in a backup, but for the positions its games start from: earlier versions look for those. */
+  toJSON() {
+    const starts = new Set([this.root, ...this.lines.map(line => line.root ?? this.root)]);
+    return { ...this, nodes: Object.fromEntries(Array.from(starts, key => [key, { key, fen: `${key} 0 1`, visits: 0, edges: [] }])) };
+  }
 }
 
 // One game is staged atomically by the parser. Earlier completed games stay usable.

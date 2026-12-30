@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import fs from 'node:fs/promises';
 import { importPgn, DEFAULT_SETTINGS, positionKey } from '../src/core.js';
 import { Chess } from 'chess.js';
 async function open(page) { await page.goto('http://127.0.0.1:4273'); await page.waitForFunction(() => window.__forgeReady); }
@@ -61,7 +62,7 @@ test('Home defaults to all history and Sync revisits older deduplicated history'
 test('dismissal survives actual backup restore and a fresh Stockfish grow, with orphan reinstate',async({page})=>{
  await open(page);await seed(page);await page.locator('.nav [data-view="leaks"]').click();await page.getByRole('button',{name:'Dismiss mistake',exact:true}).click();
  await page.getByRole('button',{name:'Settings',exact:true}).click();
- const pending=page.waitForEvent('download');await page.locator('[data-action="backup"]').click();const dl=await pending;const fs=await import('node:fs/promises');const text=await fs.readFile(await dl.path(),'utf8');const backup=JSON.parse(text);expect(backup.dismissed.length).toBe(1);expect(Object.keys(backup.dismissedPositions).length).toBe(1);expect(backup.cards.length).toBe(1);
+ const pending=page.waitForEvent('download');await page.locator('[data-action="backup"]').click();const dl=await pending;const text=await fs.readFile(await dl.path(),'utf8');const backup=JSON.parse(text);expect(backup.dismissed.length).toBe(1);expect(Object.keys(backup.dismissedPositions).length).toBe(1);expect(backup.cards.length).toBe(1);
  page.on('dialog',d=>d.accept());await page.locator('#restore-file').setInputFiles({name:'backup.json',mimeType:'application/json',buffer:Buffer.from(text)});await expect(page.getByRole('status')).toContainText('Backup restored');
  await page.getByRole('button',{name:'Settings',exact:true}).click();await page.locator('#theory-source').selectOption('none');await page.locator('[name="depth"]').fill('4');await page.getByRole('button',{name:'Save',exact:true}).click();
  await page.locator('.nav [data-view="games"]').click();await page.locator('[data-action="grow"]').click();await expect(page.locator('.toast')).toContainText('Repertoire ready',{timeout:120000});
@@ -74,4 +75,22 @@ test('dismissal survives actual backup restore and a fresh Stockfish grow, with 
  // Reinstating the orphan brings the root recall card back into the queue.
  await expect(page.locator('.nav [data-view="train"] em')).toHaveText('2');
  await page.locator('.nav [data-view="train"]').click();await expect(page.locator('.prompt h2')).toHaveText('White to move');
+});
+test('a backup holds the games once, without their positions, and brings everything back',async({page})=>{
+ page.on('dialog',d=>d.accept());await page.goto('/');await page.waitForFunction(()=>window.__forgeReady);
+ const graphs=()=>page.evaluate(()=>new Promise(resolve=>{const open=indexedDB.open('repertoire-forge',1);open.onsuccess=()=>{const read=open.result.transaction('state').objectStore('state').get('graphs');read.onsuccess=()=>{open.result.close();resolve(read.result);};};}));
+ await page.locator('.nav [data-view="games"]').click();await page.locator('#pgn').fill('[White "Me"]\n[Black "A"]\n\n1. e4 e5 (1... c5 2. Nf3) 2. Nf3 *\n\n[White "Me"]\n[Black "B"]\n\n1. d4 d5 *');await page.locator('[data-action=import]').click();
+ await expect(page.locator('#notification')).toContainText('Added 2 games');
+ await page.getByRole('button',{name:'Settings'}).click();await page.locator('#book-file').setInputFiles({name:'book.pgn',mimeType:'text/plain',buffer:Buffer.from('1. e4 e5 2. Nf3 Nc6 *')});
+ await expect(page.locator('#notification')).toContainText('Book loaded');
+ if(!await page.locator('#settings-dialog').isVisible())await page.getByRole('button',{name:'Settings'}).click();
+ const [file]=await Promise.all([page.waitForEvent('download'),page.locator('[data-action=backup]').click()]),text=await fs.readFile(await file.path(),'utf8'),backup=JSON.parse(text),before=await graphs();
+ expect(backup.sourceGraph).toBe(null);expect(backup.graph.lines).toHaveLength(3);expect(Object.keys(backup.graph.nodes)).toEqual([backup.graph.root]);
+ expect(Object.keys(backup.book.nodes)).toHaveLength(5);
+ await page.evaluate(()=>new Promise(resolve=>{const open=indexedDB.open('repertoire-forge',1);open.onsuccess=()=>{const change=open.result.transaction('state','readwrite');change.objectStore('state').clear();change.oncomplete=()=>{open.result.close();resolve();};};}));
+ await page.reload();await page.waitForFunction(()=>window.__forgeReady);await page.getByRole('button',{name:'Settings'}).click();
+ await page.locator('#restore-file').setInputFiles({name:'backup.json',mimeType:'application/json',buffer:Buffer.from(text)});await expect(page.locator('#notification')).toContainText('Backup restored');
+ expect(await graphs()).toEqual(before);
+ await page.locator('.nav [data-view="repertoire"]').click();await expect(page.locator('.replies > li')).toHaveCount(2);
+ await page.keyboard.press('ArrowRight');await expect(page.locator('.replies > li')).toHaveCount(2);
 });

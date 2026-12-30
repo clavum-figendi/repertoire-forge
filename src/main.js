@@ -51,7 +51,6 @@ const openStore = () => new Promise((resolve, reject) => { const req = indexedDB
 /** What an ordinary change can touch. The games and the look-ups are stored apart. */
 const everyday = () => ({ draft: state.draft, cards: state.cards, mistakes: state.mistakes, settings: state.settings, source: state.source, dismissed: state.dismissed, dismissedPositions: state.dismissedPositions, archive: state.archive, profile: state.profile,
   reviewLog: state.reviewLog.slice(-5000), grownAt: state.grownAt, grownGames: state.grownGames, exportOptions: state.exportOptions, backupAt: state.backupAt, unfinished: state.unfinished });
-const snapshot = () => ({ ...everyday(), graph: state.graph, sourceGraph: state.sourceGraph, book: state.book, analysisCache: state.analysisCache, theoryCache: state.theoryCache });
 // The workspace is stored as three records so that everyday saves stay small: `workspace` (cards, review
 // log, settings: written on every change), `graphs` (the games and the repertoire) and `caches` (engine
 // and opening look-ups). The last two are rewritten only when their fingerprint changes; a fingerprint is
@@ -1270,12 +1269,14 @@ function workspace(data, settings, deep = true) {
 async function restore(file) {
   if (occupied()) return;
   try {
-    if (file.size > 60 * 1024 * 1024) throw new Error('Backup limit is 60 MB.');
+    if (file.size > 256 * 1024 * 1024) throw new Error('Backup limit is 256 MB.');
     let restored;
     // A large backup takes a while to check move by move: do it in slices, with progress, so the page stays alive.
     await task('Checking backup', async signal => {
       const data = JSON.parse(await file.text());
       if (data.format !== 'repertoire-forge' || data.version !== 1) throw new Error('Not a supported Repertoire Forge backup.');
+      // The positions of an archive follow from its games, and those are what gets checked.
+      for (const archive of [data.sourceGraph || data.graph, data.book]) if (archive?.lines) delete archive.nodes;
       const graphs = graphsOf(data);
       for (const [i, graph] of graphs.entries()) await validateGraphGently(graph, done => { signal.throwIfAborted(); updateProgress(`${Math.round(100 * (i + done) / graphs.length)}% checked`); });
       restored = workspace(data, { cloudUrl: state.settings.cloudUrl });
@@ -1449,9 +1450,12 @@ function openKey(key) {
   Object.assign(state, { side: key.split(' ')[1], flipped: false, tree: 'all', path, inspection: null, view: 'repertoire' }); render();
 }
 async function backup() {
-  await Promise.all([state.sourceGraph?.wake(), state.book?.wake()]);
+  await state.book?.wake();
   state.backupAt = Date.now();
-  download(`repertoire-forge-${dayKey()}.json`, JSON.stringify({ format: 'repertoire-forge', version: 1, createdAt: new Date().toISOString(), ...snapshot() }), 'application/json');
+  const { graph, sourceGraph, book, analysisCache, theoryCache } = state;
+  // The book keeps its positions, as an earlier version would look moves up in it and find nothing.
+  download(`repertoire-forge-${dayKey()}.json`, JSON.stringify({ format: 'repertoire-forge', version: 1, createdAt: new Date().toISOString(), ...everyday(),
+    graph, sourceGraph: sourceGraph === graph ? null : sourceGraph, book: book && { ...book, nodes: book.nodes }, analysisCache, theoryCache }), 'application/json');
   $('.backup-nudge')?.remove();
   await save();
 }
