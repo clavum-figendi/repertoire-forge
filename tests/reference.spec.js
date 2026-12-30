@@ -52,6 +52,17 @@ test('Lichess is asked only about moves Stockfish rejects, and what is settled c
   expect(asked.length).toBe(before + 1);
 });
 
+test('new games join a finished repertoire as soon as they are settled', async ({ page }) => {
+  let answer = Promise.resolve(); const asked = await open(page, async route => { await answer; await route.fulfill({ json: { white: 900, draws: 900, black: 900, moves: [] } }); });
+  await add(page, game('Me', 'A', '1. e4 e5 2. Nf3 Nc6'), game('Me', 'B', '1. e4 c5 2. Nf3 d6')); await settings(page, { depth: 8, mistakeCp: 200 }); await analyse(page); await finished(page);
+  let release; answer = new Promise(resolve => { release = resolve; });
+  await add(page, game('Me', 'C', '1. e4 e5 2. Nf3 Nc6 3. Nxe5 Nxe5'), game('Me', 'D', '1. d4 d5 2. c4 e6')); await analyse(page);
+  await expect(heading(page)).toHaveText('Analysis under way', { timeout: 60000 }); await expect(page.locator('.grow')).toContainText('1 game still to finish');
+  expect((await cards(page)).map(card => card.san).sort()).toEqual(['Nf3', 'Nf3', 'c4', 'e4']);
+  release(); await finished(page); expect(asked.length).toBe(1);
+  await expect(page.locator('.nav [data-view="leaks"] em')).toHaveText('1'); expect(await cards(page)).toHaveLength(5);
+});
+
 test('without the reference the settled games are kept, and a finished repertoire is left alone', async ({ page }) => {
   await open(page, route => route.abort());
   await page.getByRole('button', { name: 'try sample games' }).click();

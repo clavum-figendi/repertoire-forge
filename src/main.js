@@ -1146,7 +1146,9 @@ async function grow() {
   const source = state.sourceGraph || state.graph;
   if (!source.games) return;
   await backgroundTask(FORGING, async signal => {
-    const ref = state.source, online = ref === 'masters' || ref === 'lichess', cut = cutBy(), finished = state.cards.length > 0 && !state.unfinished, cache = state.analysisCache;
+    const ref = state.source, online = ref === 'masters' || ref === 'lichess', cut = cutBy(), cache = state.analysisCache;
+    // A finished repertoire that was made with other settings stays until the new one is complete.
+    const stands = state.cards.length > 0 && !state.unfinished && state.reforge;
     if (ref === 'book') {
       if (!state.book) throw new Error('No book loaded. Import a book PGN in Settings or choose another opening reference.');
       await state.book.wake(signal);
@@ -1158,8 +1160,8 @@ async function grow() {
     let analyzed = 0, result, heard;
     do {
       if (enquiry.open) {
-        // What is settled of a first repertoire can be used while the last answers come in.
-        if (!finished) { adopt(result, source.games, cut); refresh(); save(); }
+        // What is settled can be used while the last answers come in.
+        if (!stands) { adopt(result, source.games, cut); refresh(); save(); }
         await Promise.race([enquiry.settled(), sleep(60000, signal)]);
       }
       const before = analyzed, again = Boolean(result);
@@ -1177,8 +1179,8 @@ async function grow() {
       analyzed += result.stats.analyzed;
     } while (result.stats.pending && (enquiry.open || enquiry.heard > heard));
     const { pending, yourMistakes, opponentMistakes } = result.stats, { failure } = enquiry;
-    if (!finished || !failure) { adopt(result, source.games, cut); await save(); navigator.storage?.persist?.().catch(() => {}); }
-    if (failure) throw new Error(`${failure.message.replace(/\.?$/, '.')} ${finished ? 'Your repertoire is unchanged: try again' : `${plural(pending, 'game')} still to finish: continue on Home`} later, or choose another opening reference in Settings.`);
+    if (!stands || !failure) { adopt(result, source.games, cut); await save(); navigator.storage?.persist?.().catch(() => {}); }
+    if (failure) throw new Error(`${failure.message.replace(/\.?$/, '.')} ${stands ? 'Your repertoire is unchanged: try again' : `${plural(pending, 'game')} still to finish: continue on Home`} later, or choose another opening reference in Settings.`);
     notify(`${pending ? `Paused after ${analyzed.toLocaleString()} new positions: ${plural(pending, 'game')} still to finish. Analyse again to continue where it stopped. So far` : 'Repertoire ready'}: ${state.cards.length} positions, ${yourMistakes} of your mistakes and ${opponentMistakes} opponent slips found.`);
   });
 }
