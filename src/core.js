@@ -92,7 +92,7 @@ export function* positionsOf({ root, lines }) {
     while (line.game !== undefined && lines[i]?.game === line.game && !lines[i].manual) played.push(replay(lines[i++]));
     enter(graph, place(start), played);
   }
-  if (!lines.length) node(graph, START);
+  if (!graph.nodes[root]) node(graph, START);
   return graph.nodes;
 }
 /** A movetext token without its move number and annotation; empty when it is not a move. */
@@ -223,7 +223,7 @@ export function importPgn(text, existingGraph, {deduplicate=false, maxStoredPlie
     }
   }
   flush();
-  if (!graph.lines.length) node(graph, START);
+  if (!graph.nodes[graph.root]) node(graph, START);
   return graph;
 }
 

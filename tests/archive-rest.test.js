@@ -27,6 +27,9 @@ test('an archive builds the positions it was imported with from its lines alone'
   assert.equal(many.nodes, nodes); assert.equal(nodes[graph.root].visits, 4000 / graph.lines.length * graph.lines.filter(line => line.root === graph.root).length);
   assert.deepEqual(Object.keys(new Archive(importPgn('')).nodes), [positionKey(START)]);
   assert.ok(graph.nodes[graph.lines.at(-1).root], 'a shortened FEN header names a position that exists');
+  const aborted = importPgn('[White "Me"]\n\n1-0\n\n' + game('aaaaaaa5', '27... Kd7 28. Kd2', '1-0', '[FEN "4k3/8/8/8/8/8/8/4K3 b - - 0 27"]\n'));
+  assert.ok(aborted.nodes[aborted.root], 'so does the start, if the first game has no moves and no other begins there'); assert.doesNotThrow(() => validateGraph(structuredClone(aborted)));
+  assert.deepEqual(new Archive({ ...aborted, nodes: undefined }).nodes, aborted.nodes);
 });
 
 test('an archive is stored and backed up as its lines; a backup adds the positions they start from', () => {

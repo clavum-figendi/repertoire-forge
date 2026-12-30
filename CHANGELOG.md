@@ -31,6 +31,7 @@
 - Chess.com months are cut into games as they stream in, no longer put together letter by letter.
 - Adding a PGN to an archive changes a copy that shares every position it does not touch (`forkGraph` in `src/core.js`) instead of a full copy.
 - A game whose FEN header is shortened, or names an en-passant square no pawn can use, starts from the right position in the explorer.
+- A PGN file that opens with a game without moves, followed only by games from set-up positions, gives a graph that includes its start position again.
 
 ## 0.4.0
 
