@@ -104,8 +104,9 @@ export function sleep(ms, signal) {
   });
 }
 
+const REFUSALS = { 401: ' (open to signed-in Lichess users only)', 429: ' (rate limited; please retry later)' };
 async function boundedResponse(response, limit, signal) {
-  if (!response.ok) throw new Error(`Public API returned HTTP ${response.status}${response.status === 429 ? ' (rate limited; please retry later)' : ''}`);
+  if (!response.ok) throw new Error(`Public API returned HTTP ${response.status}${REFUSALS[response.status] || ''}`);
   const reader=response.body.getReader(); const chunks=[]; let size=0;
   try { while(true) {signal?.throwIfAborted(); const {done,value}=await reader.read(); if(done)break; size+=value.length; if(size>limit)throw new Error('Import exceeds size limit. Use a smaller PGN export.'); chunks.push(value);} }
   catch(e) {await reader.cancel();throw e;}
@@ -122,11 +123,11 @@ export async function getTheory(fen, source = 'masters', signal) {
   if (!['masters','lichess'].includes(source)) throw new Error('Unknown theory source');
   new Position(fen);
   const answer = asking.then(async () => {
-    const early = 1100 - (Date.now() - lastAsked);
+    const early = Math.min(1100, lastAsked + 1100 - Date.now()); // no longer than that, even if the clock was set back
     if (early > 0) await sleep(early, signal);
     signal?.throwIfAborted();
     lastAsked = Date.now();
-    const url = new URL('https://explorer.lichess.ovh/' + source), ask = { fen, moves: 30, topGames: 0, ...(source === 'lichess' && { ratings: '2200,2500', speeds: 'blitz,rapid,classical', recentGames: 0 }) };
+    const url = new URL('https://explorer.lichess.org/' + source), ask = { fen, moves: 30, topGames: 0, ...(source === 'lichess' && { ratings: '2200,2500', speeds: 'blitz,rapid,classical', recentGames: 0 }) };
     for (const [name, value] of Object.entries(ask)) url.searchParams.set(name, value);
     const data = JSON.parse(await request(url, { signal, limit: 2 * 1024 * 1024 }));
     if (!Array.isArray(data.moves) || !['white','draws','black'].every(k => Number.isFinite(data[k]) && data[k] >= 0)) throw new Error('Invalid opening explorer response');
@@ -145,9 +146,9 @@ export function createEnquiry(put, { signal, onAnswer }) {
   async function next(fen) {
     for (let tries = 1; !failure; tries++) {
       try { await put(fen); heard++; return onAnswer?.(); } catch (error) {
-        // Asked too often, Lichess wants a minute's rest. A connection that dropped gets a second chance.
+        // Asked too often, Lichess wants a minute's rest. A connection that dropped gets a second chance, a refusal none.
         const busy = /HTTP 429/.test(error.message);
-        if (signal.aborted || tries > (busy ? 3 : 1)) failure = error; else await sleep(busy ? 60000 : 5000, signal);
+        if (signal.aborted || tries > (busy ? 3 : /HTTP 4/.test(error.message) ? 0 : 1)) failure = error; else await sleep(busy ? 60000 : 5000, signal);
       }
     }
   }

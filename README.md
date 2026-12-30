@@ -9,7 +9,7 @@ A chess repertoire grown from the games you actually play. Import your Lichess o
 ## How it works
 
 1. **Import.** Enter your Lichess or Chess.com username (public games, no password) or paste/upload PGN. Your username tells Forge which side of each game is yours; for PGN it is detected from the player who appears in most games. *Sync new games* fetches only what is new.
-2. **Analyse.** Each game is followed until its first mistake by either side (a move losing more than the threshold, 0.25 pawn by default). Bundled Stockfish 17.1 is the judge. An opening move it rejects still stands if it is well-known theory (Lichess Masters or 2200+ statistics, or your own book PGN). Only those moves are looked up, in the background, and you can train on what is settled before the last answers are in. Results are remembered, so a growing archive only analyses new positions.
+2. **Analyse.** Each game is followed until its first mistake by either side (a move losing more than the threshold, 0.25 pawn by default). Bundled Stockfish 17.1 is the judge. An opening move it rejects still stands if it is well-known theory (Lichess Masters statistics, or your own book PGN). Only those moves are looked up, in the background, and you can train on what is settled before the last answers are in. Results are remembered, so a growing archive only analyses new positions.
 3. **Your repertoire.** For every position where you were to move:
    - **Your move:** the move you played, if it was sound (your most frequent sound choice wins, and a move you added by hand goes before it). Your style stays yours.
    - **Fix:** Stockfish's move, where you erred. The move you used to play is shown so you can unlearn it.
@@ -83,7 +83,7 @@ The build script uses standard javac/aapt/d8/zipalign/apksigner directly (no Gra
 - The consolidated tree is only as correct as the analysis behind it: "correct" means no move lost more than your threshold at your depth. Moves you add by hand are trusted until an analysis marks them as mistakes. Transpositions appear once per move order, as PGN requires.
 - **Maia predictions** are under *Repertoire → Look deeper*. Choose 2100–2800 in steps of 100 for Maia-3 5M (about 35 MB with the runtime). The selected Elo applies to both players. Maia-3 uses up to seven preceding positions from the current line. The default 2000+ group and lower groups still use Maia-2 rapid (about 106 MB with the runtime). Each model loads on demand from the app’s own origin. A prediction is an estimate of move frequency, with no guarantee of FIDE strength or accuracy at extreme ratings. Stockfish still evaluates mistakes and drills still use repertoire replies.
 - **Help** opens with the ? button or the question mark key. Search for a task such as “backup”, “Maia” or “no cards”.
-- Public API rate limits, CORS restrictions or outages may block online imports/theory; file import works independently. No credentials requested.
+- Public API rate limits, CORS restrictions or outages may block online imports/theory; file import works independently. No credentials requested. Lichess opens its database of players rated 2200+ to signed-in users only, so that opening reference gets no new answers; Masters works without a login.
 - Statistical theory sources, licenses and links are listed in SOURCES.md. No copyrighted textbook content is bundled.
 
 GPLv3. Stockfish license/authors and dependency licenses are included.

@@ -4,7 +4,7 @@ const game = (white, black, moves) => `[White "${white}"]\n[Black "${black}"]\n[
 /** Opens the app with a stand-in for the opening explorer; returns the positions it is asked about. */
 async function open(page, answer) {
   const asked = [];
-  await page.route('https://explorer.lichess.ovh/**', async route => { asked.push(new URL(route.request().url()).searchParams.get('fen')); await answer(route); });
+  await page.route('https://explorer.lichess.org/**', async route => { asked.push(new URL(route.request().url()).searchParams.get('fen')); await answer(route); });
   page.on('dialog', dialog => dialog.accept());
   await page.goto('/'); await page.waitForFunction(() => window.__forgeReady);
   return asked;
@@ -70,8 +70,10 @@ test('without the reference the settled games are kept, and a finished repertoir
   await expect(page.locator('#notification')).toContainText('Repertoire ready'); await expect(heading(page)).toHaveCount(0);
   const known = await page.locator('.sides').innerText();
   // From here on it is outdated, not unfinished: the next attempt may fail without touching it.
+  await page.unroute('https://explorer.lichess.org/**'); let refused = 0;
+  await page.route('https://explorer.lichess.org/lichess?**', route => { refused++; return route.fulfill({ status: 401 }); });
   await settings(page, { source: 'lichess' }); await analyse(page); await finished(page);
-  await expect(page.getByRole('alert')).toContainText(/Theory unavailable \(lichess\).*Your repertoire is unchanged/);
+  await expect(page.getByRole('alert')).toContainText(/Theory unavailable \(lichess\).*signed-in Lichess users only.*Your repertoire is unchanged/); expect(refused, 'a refusal is final').toBe(1);
   await page.reload(); await page.waitForFunction(() => window.__forgeReady);
   await expect(heading(page)).toHaveText('Repertoire out of date'); expect(await page.locator('.sides').innerText()).toBe(known);
 });

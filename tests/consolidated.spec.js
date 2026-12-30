@@ -115,7 +115,7 @@ test('review offers a hint, keyboard reveal, an undo for the last grade and a fo
 });
 
 test('work finishing in the background never closes Settings or wipes what is being typed', async ({ page }) => {
-  await page.route('https://explorer.lichess.ovh/**', route => route.abort());
+  await page.route('https://explorer.lichess.org/**', route => route.abort());
   await page.goto('/'); await page.waitForFunction(() => window.__forgeReady);
   await page.getByRole('button', { name: 'try sample games' }).click();
   await page.getByRole('button', { name: 'Settings', exact: true }).click();

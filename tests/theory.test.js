@@ -52,6 +52,14 @@ test('an outage ends the round: nothing more is asked, and it says why', async t
   assert.deepEqual([tried, enquiry.open, enquiry.failure.message], [2, 0, 'Failed to fetch']);
 });
 
+test('a refusal is not asked again', async t => {
+  const pass = clock(t); let tried = 0;
+  t.mock.method(globalThis, 'fetch', async () => { tried++; return new Response('', { status: 401 }); });
+  const enquiry = createEnquiry(fen => getTheory(fen, 'lichess'), { signal: new AbortController().signal });
+  enquiry.ask(START); await pass(1100); await enquiry.settled();
+  assert.equal(tried, 1); assert.match(enquiry.failure.message, /HTTP 401 \(open to signed-in Lichess users only\)/);
+});
+
 test('a pause ends early when the work is cancelled', async t => {
   const pass = clock(t), controller = new AbortController(), done = [];
   sleep(1000).then(() => done.push('timer')); sleep(60000, controller.signal).then(() => done.push('cancelled'));

@@ -6,7 +6,7 @@ const SETTINGS = { ...DEFAULT_SETTINGS, depth: 6, newPerDay: 20, theme: 'auto' }
 const payload = '<img src=x onerror="window.__xss=1">';
 
 async function open(page) {
-  await page.route('https://explorer.lichess.ovh/**', route => route.abort());
+  await page.route('https://explorer.lichess.org/**', route => route.abort());
   await page.goto('/');
   await page.waitForFunction(() => window.__forgeReady);
 }

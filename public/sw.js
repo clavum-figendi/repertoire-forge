@@ -8,7 +8,7 @@
 // same from version to version, and an update does not download them again.
 const BASE = new URL('./', self.location.href);
 const PREFIX = `repertoire-forge:${BASE.pathname}:`;
-const CACHE = `${PREFIX}23`, MODELS = `${PREFIX}models`;
+const CACHE = `${PREFIX}24`, MODELS = `${PREFIX}models`;
 const localURL = path => new URL(path, BASE).href;
 const SHELL = [localURL('./'), localURL('index.html')];
 const STATIC = ['manifest.webmanifest', 'credits.html', 'engine/stockfish-17.1-lite-single-03e3232.js', 'engine/stockfish-17.1-lite-single-03e3232.wasm', 'vendor/sql-wasm.wasm', ...['w', 'b'].flatMap(c => [...'kqrbnp'].map(t => `pieces/${c}${t}.svg`))].map(localURL);
