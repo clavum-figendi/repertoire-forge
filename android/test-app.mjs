@@ -55,8 +55,9 @@ step('Back closes dialogs; a backup opens the document picker');
 
 if (!await page.locator('#settings-dialog').count()) await page.getByRole('button', { name: 'Settings', exact: true }).click();
 await page.getByRole('button', { name: 'Sign in with Lichess' }).evaluate(button => button.click()); // a locator's click waits for the page to change
+// Asked at once: behind the browser, Android may freeze the app, and its page answers no more.
+const state = await until('a sign-in starts', () => page.evaluate(() => JSON.parse(localStorage.getItem('repertoire-forge:lichess-sign-in'))?.state));
 await until('the browser opens Lichess', async () => await inFront() !== APP && /dat=https:\/\/lichess\.org/.test(await shell('dumpsys activity activities')));
-const state = await page.evaluate(() => JSON.parse(localStorage.getItem('repertoire-forge:lichess-sign-in')).state);
 await shell(`am start -W -a android.intent.action.VIEW -c android.intent.category.BROWSABLE -d "org.repertoireforge.app://sign-in?code=liu_made_up&state=${state}"`);
 await until('Lichess turns the made-up code down', () => page.evaluate(() => /sign-in failed: authorization code invalid/.test(document.querySelector('#notification')?.textContent)).catch(() => false));
 assert.equal(await inFront(), APP);

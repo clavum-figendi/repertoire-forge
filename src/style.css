@@ -294,7 +294,7 @@ main.enter > :not(.taskbar) { animation: rise .16s ease-out; }
 .speeds legend { font-size: 14px; font-weight: 560; margin-bottom: 6px; }
 .check { display: flex; align-items: center; gap: 6px; font-weight: 500; }
 .check input { width: 18px; height: 18px; accent-color: var(--steel); }
-.game-list { list-style: none; margin: 0; padding: 0; display: grid; }
+.game-list { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); }
 .game-list li { display: flex; align-items: center; gap: 12px; padding: 9px 2px; border-bottom: 1px solid var(--line-2); font-size: 14px; }
 .game-list li:last-child { border-bottom: 0; }
 .game-list .players { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
@@ -308,7 +308,7 @@ main.enter > :not(.taskbar) { animation: rise .16s ease-out; }
   .game-list li { flex-wrap: wrap; gap: 8px; contain-intrinsic-size: auto 88px; }
   .game-list .players { flex-basis: calc(100% - 40px); }
 }
-#game-results { display: grid; gap: 10px; }
+#game-results { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
 .game-list .players img { width: 20px; height: 20px; }
 .game-list b { font-weight: 560; }
 .result { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 7px; background: var(--line-2); color: var(--muted); font-size: 12px; font-weight: 700; flex: none; }
@@ -469,7 +469,7 @@ table.openings { width: 100%; border-collapse: collapse; font-size: 14.5px; }
   .nav .count { position: absolute; top: 4px; left: 50%; margin: 0 0 0 6px; min-width: 18px; padding: 0 5px; font-size: 10.5px; }
   main { padding: 18px 14px 40px; }
   .hero { grid-template-columns: 1fr; gap: 28px; padding: 2vh 0; }
-  .home-grid, .games-grid, .form-grid { grid-template-columns: 1fr; }
+  .home-grid, .games-grid, .form-grid { grid-template-columns: minmax(0, 1fr); }
   .grow { grid-template-columns: 1fr; }
   .grow > div:first-child { display: none; }
   .connect-row { flex-direction: column; }

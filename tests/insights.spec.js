@@ -4,9 +4,9 @@ import { importPgn, positionKey, DEFAULT_SETTINGS } from '../src/core.js';
 
 const at = (...moves) => { const c = new Chess(); for (const m of moves) c.move(m); return c.fen(); };
 const card = (moves, uci, extra = {}) => ({ id: positionKey(at(...moves)), fen: at(...moves), uci, san: '', source: 'your games', kind: 'move', seen: 1, due: 0, interval: 0, repetitions: 0, lapses: 0, ease: 2.5, ...extra });
-const game = (white, black, moves, result = '1-0') => `[White "${white}"]\n[Black "${black}"]\n[Opening "Open Game: Test"]\n[Result "${result}"]\n\n${moves} ${result}`;
-function workspace() {
-  const graph = importPgn([game('Me', 'A', '1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Bxc6'), game('Me', 'B', '1. e4 e5 2. Nf3 Nf6 3. Nc3 Nc6', '0-1'), game('D', 'Me', '1. e4 c5 2. Nf3 d6', '1/2-1/2')].join('\n\n'));
+const game = (white, black, moves, result = '1-0', opening = 'Open Game: Test') => `[White "${white}"]\n[Black "${black}"]\n[Opening "${opening}"]\n[Result "${result}"]\n\n${moves} ${result}`;
+function workspace(opening) {
+  const graph = importPgn([game('Me', 'A', '1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Bxc6'), game('Me', 'B', '1. e4 e5 2. Nf3 Nf6 3. Nc3 Nc6', '0-1'), game('D', 'Me', '1. e4 c5 2. Nf3 d6', '1/2-1/2', opening)].join('\n\n'));
   Object.assign(graph.lines[0], { mistakePly: 5, mistakeBy: 'opponent' });
   Object.assign(graph.lines[1], { mistakePly: 4, mistakeBy: 'you' });
   const cards = [card([], 'e2e4'), card(['e4', 'e5'], 'g1f3'), card(['e4', 'e5', 'Nf3', 'Nc6'], 'f1b5'),
@@ -14,9 +14,9 @@ function workspace() {
   const slip = (moves, uci, san, by) => ({ id: positionKey(at(...moves)) + ':' + uci, key: positionKey(at(...moves)), fen: at(...moves), uci, san, best: by === 'you' ? 'f3e5' : 'g8f6', by, count: 1, loss: 60, games: [], punished: 0, missed: 0 });
   return { graph, sourceGraph: graph, cards, mistakes: [slip(['e4', 'e5', 'Nf3', 'Nf6'], 'b1c3', 'Nc3', 'you'), slip(['e4', 'e5', 'Nf3', 'Nc6', 'Bb5'], 'a7a6', 'a6', 'opponent')], settings: { ...DEFAULT_SETTINGS, username: 'Me', theme: 'light', newPerDay: 100 }, grownAt: Date.now(), grownGames: 3, dismissed: [], reviewLog: [{ t: Date.now() - 86400000, id: 'x', grade: 'good', correct: true, fresh: false }] };
 }
-async function seeded(page) {
+async function seeded(page, opening) {
   await page.goto('/'); await page.waitForFunction(() => window.__forgeReady);
-  await page.evaluate(async data => { const db = await new Promise(r => { const q = indexedDB.open('repertoire-forge', 1); q.onsuccess = () => r(q.result); }); await new Promise(r => { const t = db.transaction('state', 'readwrite'); t.objectStore('state').put(data, 'workspace'); t.oncomplete = r; }); }, workspace());
+  await page.evaluate(async data => { const db = await new Promise(r => { const q = indexedDB.open('repertoire-forge', 1); q.onsuccess = () => r(q.result); }); await new Promise(r => { const t = db.transaction('state', 'readwrite'); t.objectStore('state').put(data, 'workspace'); t.oncomplete = r; }); }, workspace(opening));
   await page.reload(); await page.waitForFunction(() => window.__forgeReady);
 }
 const stored = page => page.evaluate(() => new Promise(r => { const q = indexedDB.open('repertoire-forge', 1); q.onsuccess = () => { const g = q.result.transaction('state').objectStore('state').get('workspace'); g.onsuccess = () => r(g.result); }; }));
@@ -107,4 +107,13 @@ test('line drills can use the consolidated tree, and dropped PGN files are impor
   await page.locator('.nav [data-view="games"]').click();
   await expect(page.locator('.page-head .sub')).toContainText('4 imported');
   await expect(page.locator('.drop-veil')).toBeHidden();
+});
+
+test('no page scrolls sideways on a phone, however long the name of an opening', async ({ page }) => {
+  await page.setViewportSize({ width: 360, height: 780 });
+  await seeded(page, "Queen's Gambit Declined, Semi-Slav with the Botvinnik System: Main Line");
+  for (const view of ['home', 'repertoire', 'leaks', 'train', 'games', 'insights']) {
+    await page.goto(`/#/${view}`); await expect(page.locator('#main')).toHaveAttribute('data-page', view);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth), view).toBeLessThanOrEqual(360);
+  }
 });
