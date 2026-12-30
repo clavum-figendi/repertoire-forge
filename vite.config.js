@@ -12,5 +12,8 @@ const onDemand = {
 
 export default defineConfig({
   plugins: [onDemand],
+  // Private fields and methods stay as written: spelled out for browsers of 2020, which lack other things the app
+  // needs, they cost a fifth of every import.
+  build: { target: 'es2022' },
   optimizeDeps: { include: ['onnxruntime-web/wasm', '@indiefoundry/maia2-onnx'] },
 });
