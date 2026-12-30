@@ -6,7 +6,7 @@ import { createEngine, getTheory, fetchGames } from './services.js';
 import { exportAnki, exportCsv, download } from './export.js';
 import { startDrill, advanceDrill, drillChoices, chooseDrillReply } from './drill.js';
 import { helpMarkup, searchHelp } from './help.js';
-import { predictMaia, maiaRatings, models, modelFor, ratingLabel, MAIA_RUNTIME_BYTES, MAIA_RATING } from './maia.js';
+import { predictMaia, releaseMaia, maiaRatings, models, modelFor, ratingLabel, MAIA_RUNTIME_BYTES, MAIA_RATING } from './maia.js';
 import { Archive, importPgnGently } from './archive-workspace.js';
 import { cloudBase, cloudRequest, DEFAULT_CLOUD_URL } from './cloud-client.js';
 import { mountBoard, miniBoard } from './board.js';
@@ -1055,9 +1055,9 @@ function adoptIdentity(graph) {
 async function task(label, fn, failure = '') {
   if (occupied()) return;
   state.busy = true; state.task = label; state.controller = new AbortController(); state.progress = null; state.error = ''; render();
-  try { await fn(state.controller.signal); restEngine(); }
+  try { await fn(state.controller.signal); }
   catch (e) { closeEngine(); notify(state.controller?.signal.aborted ? 'Cancelled. Nothing was lost; analysed positions are remembered.' : (failure && failure + ': ') + e.message, true); }
-  finally { state.busy = false; state.controller = null; state.revision++; settle(); refresh(); }
+  finally { unloadLater(); state.busy = false; state.controller = null; state.revision++; settle(); refresh(); }
 }
 // Long-running jobs (archive import, analysis) run in the background: the user can keep
 // browsing and training existing cards while they work. Engine-based actions and anything
@@ -1068,7 +1068,7 @@ async function backgroundTask(label, fn) {
   const signal = state.backgroundController.signal;
   try { await fn(signal); return true; }
   catch (e) { notify(signal.aborted ? 'Cancelled. Everything processed so far is kept.' : e.message, true); return false; }
-  finally { closeEngine(); state.background = false; state.backgroundController = null; state.task = ''; state.progress = null; state.revision++; settle(); refresh(); }
+  finally { closeEngine(); unloadLater(); state.background = false; state.backgroundController = null; state.task = ''; state.progress = null; state.revision++; settle(); refresh(); }
 }
 function paintTaskbar() {
   const bar = $('.taskbar');
@@ -1082,20 +1082,22 @@ function updateProgress(p) {
   state.progress = { ...state.progress, ...(typeof p === 'string' ? { text: p } : { text: '', ...p }) };
   progressFrame ||= requestAnimationFrame(() => { progressFrame = 0; paintTaskbar(); });
 }
-let engineRest = 0;
+let unloading = 0;
 /** Stockfish, loaded when the first position needs it. */
 async function engine(signal) {
-  clearTimeout(engineRest);
+  clearTimeout(unloading);
   if (state.engine) return state.engine;
   let listener;
   const cancelled = new Promise((_, reject) => { listener = () => reject(new DOMException('Cancelled', 'AbortError')); signal.addEventListener('abort', listener, { once: true }); });
   const loading = createEngine(m => { if (!signal.aborted) updateProgress(m); }).then(e => { if (signal.aborted) { e.close(); throw new DOMException('Cancelled', 'AbortError'); } state.engine = e; return e; });
   try { return await Promise.race([loading, cancelled]); } finally { signal.removeEventListener('abort', listener); }
 }
-function closeEngine() { clearTimeout(engineRest); state.engine?.close(); state.engine = null; }
-/** A loaded engine answers the next question much sooner. It stays for half a minute, as it holds 100 MB. */
-function restEngine() { clearTimeout(engineRest); engineRest = setTimeout(closeEngine, 30000); }
-document.addEventListener('visibilitychange', () => { if (document.hidden && !occupied()) closeEngine(); });
+function closeEngine() { state.engine?.close(); state.engine = null; }
+// What was loaded for one question answers the next much sooner, but holds 100 MB (Stockfish) to 400 (Maia-2).
+// It goes after two minutes without a question, or when the app is left.
+function unload() { closeEngine(); releaseMaia(); }
+function unloadLater() { clearTimeout(unloading); unloading = setTimeout(unload, 120000); }
+document.addEventListener('visibilitychange', () => { if (document.hidden && !occupied()) unload(); });
 function bookTheory(fen) {
   const node = state.book?.nodes[positionKey(fen)];
   const moves = (node?.edges || []).map(e => ({ ...e, white: e.white || 0, draws: e.draws || 0, black: e.black || 0 }));

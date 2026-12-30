@@ -16,6 +16,9 @@ function failWorker(error) {
   pending.clear();
 }
 
+/** Give back the memory of a loaded model. The next prediction loads it again, from the offline copy. */
+export function releaseMaia() { if (!pending.size) failWorker(); }
+
 function getWorker() {
   if (worker) return worker;
   if (typeof Worker === 'undefined') throw new Error('Maia requires browser Web Worker support');
