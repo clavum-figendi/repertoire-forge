@@ -290,7 +290,8 @@ export function sourceLines(graph, maxPly = 512) {
   walk(graph.root, [], new Set(), graph.nodes[graph.root].fen);
   return lines;
 }
-function theorySkip(data, uci, turn, settings) {
+/** Does the reference vouch for this move? */
+function vouched(data, uci, turn, settings) {
   const total = entry => entry.white + entry.draws + entry.black;
   if (!data || !Array.isArray(data.moves) || !['white','draws','black'].every(k => Number.isFinite(data[k]) && data[k] >= 0)) throw new Error('Invalid theory response');
   const candidate = data.moves.find(m => m.uci === uci);
@@ -304,6 +305,8 @@ function isUserSide(line, turn, settings) {
   if (!user) return null;
   return (turn === 'w' ? line.white : line.black)?.toLowerCase() === user;
 }
+/** Raised inside backsolve when a line has to wait: the budget is spent, or the reference has not been heard. */
+const PAUSED = Symbol('line has to wait');
 /**
  * Grow a repertoire from game lines. Each line is followed until its first mistake (by either
  * side); the mistake and its best reply are kept, later moves are pruned.
@@ -311,22 +314,25 @@ function isUserSide(line, turn, settings) {
  * was sound (most frequent first), the engine's move when you erred ('fix'), and the punishing
  * move after an opponent's mistake ('punish'). `cache`/`theoryCache` (plain objects) persist
  * analysis between runs so a growing archive only analyses new positions.
+ *
+ * In the first `settings.theoryPlies` plies an opening reference has a say. What it is known to vouch for
+ * (`theoryCache`, or `theory`, one that is at hand) is accepted without the engine. One that takes time to
+ * answer is asked only about moves the engine rejects: `ask(fen)` is told where that happens, and the line
+ * waits for a later run that finds the answer in `theoryCache`.
+ *
+ * `budget` caps the positions newly evaluated in one run (cached ones are free). A line that has to wait
+ * is kept as far as it was judged and counted in `stats.pending`; a later run finishes it from the
+ * caches. `settings.skipPlies` opening plies are accepted unjudged. `annotate: false` leaves the verdicts
+ * in the caches only, instead of repeating them in the graph.
  */
-/** Raised inside backsolve when a run has spent its budget of new engine evaluations. */
-const PAUSED = Symbol('analysis budget spent');
-/**
- * `budget` caps the positions newly evaluated in one run (cached ones are free). When it is spent the
- * run does not fail: lines needing more are kept as far as they were judged, counted in `stats.pending`,
- * and finish on a later run from the cache. `settings.skipPlies` opening plies are accepted unjudged.
- */
-export async function backsolve(input, { settings = {}, evaluate, theory, onProgress, onCacheChange, signal, cache: stored = {}, theoryCache: storedTheory = {}, budget = 50000 } = {}) {
+export async function backsolve(input, { settings = {}, evaluate, theory, ask, onProgress, onCacheChange, signal, cache: stored = {}, theoryCache: storedTheory = {}, budget = 50000, annotate = true } = {}) {
   const s = settingsFor(settings);
   if (typeof evaluate !== 'function') throw new Error('A real engine evaluator is required');
   abort(signal);
   const lines = sourceLines(input, s.maxPly);
   const output = emptyGraph(lines.find(line => line.fen && (line.root || input.root) === input.root)?.fen ?? input.nodes[input.root]?.fen);
   output.games = input.games; output.warnings = [...(input.warnings || [])];
-  const cache = new Map(), theoryCache = new Map(), positions = new Map(), mistakes = new Map();
+  const cache = new Map(), positions = new Map(), mistakes = new Map();
   const stats = { analyzed: 0, reused: 0, theorySkipped: 0, skipped: 0, pending: 0, mistakes: 0, yourMistakes: 0, opponentMistakes: 0, punished: 0, missed: 0, lines: 0, cards: 0, truncated: 0 };
   let work = 0;
   async function analyze({ key, fen }) {
@@ -350,7 +356,7 @@ export async function backsolve(input, { settings = {}, evaluate, theory, onProg
       }
     }
     const evaluation = cache.get(key);
-    node(output, fen, key).analysis = evaluation;
+    if (annotate) node(output, fen, key).analysis = evaluation;
     return evaluation;
   }
   const position = ({ key, fen }) => cached(positions, key, () => ({ key, fen, plays: new Map(), best: null, punish: false, seen: 0 }));
@@ -362,6 +368,7 @@ export async function backsolve(input, { settings = {}, evaluate, theory, onProg
     abort(signal);
     const chess = new Position(line.fen || input.nodes[line.root || input.root].fen);
     const resultLine = {...line, moves:[]}, seen = new Set();
+    const theirs = side => [allowedSide(line, side, s), isUserSide(line, side, s)], sides = { w: theirs('w'), b: theirs('b') };
     for (const k of ['mistakePly', 'mistakeBy', 'mistakeLoss', 'punished', 'pending']) delete resultLine[k];
     let at = place(chess);
     node(output, at.fen, at.key).visits++;
@@ -372,44 +379,39 @@ export async function backsolve(input, { settings = {}, evaluate, theory, onProg
       const play = () => { link(output, from, at = step(chess, uci), 1); return at.uci; };
       if (seen.has(key)) { stats.truncated++; break; }
       seen.add(key);
-      const trained = allowedSide(line, turn, s);
+      const [trained, mine] = sides[turn];
       if (ply < s.skipPlies) {
         resultLine.moves.push(play()); stats.skipped++;
         if (trained) record(from, uci, true);
         continue;
       }
-      let skip = false;
-      if (theory && ply < s.theoryPlies) {
-        if (!theoryCache.has(key)) {
-          const data = storedTheory[key] || await interruptible(() => theory(fen), signal); abort(signal);
-          theoryCache.set(key, data);
-          if (storedTheory[key] !== data) {
-            storedTheory[key] = data;
-            onCacheChange?.();
-          }
-        }
-        const data = theoryCache.get(key);
-        skip = theorySkip(data, uci, turn, s);
-        node(output, fen, key).theory = data;
+      const opening = ply < s.theoryPlies;
+      let known = opening && storedTheory[key];
+      if (opening && theory && !known) {
+        known = storedTheory[key] = await interruptible(() => theory(fen), signal); abort(signal);
+        onCacheChange?.();
       }
-      const parent = skip ? null : await analyze(from), played = play();
-      if (skip) { resultLine.moves.push(played); stats.theorySkipped++; if (trained) record(from, played, true, { theory: true }); continue; }
-      const child = await analyze(at);
-      resultLine.moves.push(played);
+      if (opening && (theory || known)) {
+        const skip = vouched(known, uci, turn, s);
+        if (annotate) node(output, fen, key).theory = known;
+        if (skip) { const played = play(); resultLine.moves.push(played); stats.theorySkipped++; if (trained) record(from, played, true, { theory: true }); continue; }
+      }
+      const parent = await analyze(from), played = play(), child = await analyze(at);
       const loss = score(parent) + score(child);
       const mistake = played !== parent.bestMove && loss > s.mistakeCp;
+      if (mistake && opening && ask && !known) { ask(fen); throw PAUSED; }
+      resultLine.moves.push(played);
       if (trained) { position(from).best = parent.bestMove; record(from, played, !mistake, mistake ? { loss } : {}); }
       if (mistake) {
-        stats.mistakes++;
-        const you = isUserSide(line, turn, s) ?? trained;
-        stats[you ? 'yourMistakes' : 'opponentMistakes']++;
+        const you = mine ?? trained;
+        stats.mistakes++; stats[you ? 'yourMistakes' : 'opponentMistakes']++;
         Object.assign(resultLine, { mistakePly: ply, mistakeBy: you ? 'you' : 'opponent', mistakeLoss: Math.round(Math.min(loss, 100000)) });
         const id = key + ':' + played;
         const m = mistakes.get(id) || { id, key, fen, uci: played, san: at.san, best: parent.bestMove, bestSan: sanOf(fen, parent.bestMove), loss: Math.round(Math.min(loss, 100000)), by: you ? 'you' : 'opponent', count: 0, punished: 0, missed: 0, games: [] };
         m.count++; if (line.gameId && m.games.length < 20) m.games.push(line.gameId);
         mistakes.set(id, m);
         if (child.bestMove && chess.hasMoves()) {
-          const replyTrained = allowedSide(line, chess.turn(), s), reply = step(chess, child.bestMove);
+          const [replyTrained] = sides[chess.turn()], reply = step(chess, child.bestMove);
           m.reply ||= reply.uci; m.replySan ||= reply.san;
           link(output, at, reply, 1).refutation = true;
           resultLine.moves.push(reply.uci);
@@ -426,7 +428,7 @@ export async function backsolve(input, { settings = {}, evaluate, theory, onProg
         break;
       }
     } } catch (e) {
-      // Budget spent: keep the line up to its last judged move and let a later run finish it.
+      // The line is kept up to its last judged move, and a later run finishes it.
       if (e !== PAUSED) throw e;
       resultLine.pending = true; stats.pending++;
     }

@@ -1,4 +1,6 @@
 import { Position } from './position.js';
+import { positionKey } from './core.js';
+import { theoryAnswer } from './validate.js';
 
 const BASE = import.meta.env?.BASE_URL || './';
 const ENGINE = 'engine/stockfish-17.1-lite-single-03e3232.js';
@@ -85,8 +87,23 @@ export async function createEngine(onStatus = () => {}) {
   };
 }
 
-const theoryCache = new Map();
-let theoryQueue = Promise.resolve(), lastTheory = 0;
+let clock;
+/**
+ * Resolves after `ms`, or as soon as `signal` aborts. The timers of a page that stays in the background end up
+ * going off once a minute; those of a worker keep time.
+ */
+export function sleep(ms, signal) {
+  return new Promise(resolve => {
+    const wake = () => { clearTimeout(timer); signal?.removeEventListener('abort', wake); resolve(); }, timer = setTimeout(wake, ms);
+    signal?.addEventListener('abort', wake);
+    if (!globalThis.document?.hidden) return;
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = () => { port1.close(); wake(); };
+    clock ??= new Worker(new URL('./clock-worker.js', import.meta.url), { type: 'module' });
+    clock.postMessage(ms, [port2]);
+  });
+}
+
 async function boundedResponse(response, limit, signal) {
   if (!response.ok) throw new Error(`Public API returned HTTP ${response.status}${response.status === 429 ? ' (rate limited; please retry later)' : ''}`);
   const reader=response.body.getReader(); const chunks=[]; let size=0;
@@ -99,22 +116,51 @@ async function request(url, {signal,limit=30*1024*1024,accept='application/json'
   const combined = signal ? AbortSignal.any([signal,timed]) : timed;
   return boundedResponse(await fetch(url,{signal:combined,headers:{Accept:accept}}),limit,combined);
 }
+let asking = Promise.resolve(), lastAsked = 0;
+/** What an online database has on a position. One question at a time, at least 1.1 seconds after the last. */
 export async function getTheory(fen, source = 'masters', signal) {
   if (!['masters','lichess'].includes(source)) throw new Error('Unknown theory source');
   new Position(fen);
-  const key=source+':'+fen.split(' ').slice(0,4).join(' ');
-  if(theoryCache.has(key))return structuredClone(theoryCache.get(key));
-  const task=async()=>{
+  const answer = asking.then(async () => {
+    const early = 1100 - (Date.now() - lastAsked);
+    if (early > 0) await sleep(early, signal);
     signal?.throwIfAborted();
-    const delay=Math.max(0,1100-(Date.now()-lastTheory)); if(delay) await new Promise((resolve,reject)=>{const t=setTimeout(finish,delay);function finish(){signal?.removeEventListener('abort',abort);resolve();}function abort(){clearTimeout(t);reject(signal.reason);}signal?.addEventListener('abort',abort,{once:true});});
-    if(theoryCache.has(key))return structuredClone(theoryCache.get(key));
-    lastTheory=Date.now();
-    const url=new URL('https://explorer.lichess.ovh/'+source);url.searchParams.set('fen',fen);url.searchParams.set('moves','30');url.searchParams.set('topGames','0');
-    if(source==='lichess'){url.searchParams.set('ratings','2200,2500');url.searchParams.set('speeds','blitz,rapid,classical');url.searchParams.set('recentGames','0');}
-    const data=JSON.parse(await request(url,{signal,limit:2*1024*1024}));
-    if(!Array.isArray(data.moves) || !['white','draws','black'].every(k=>Number.isFinite(data[k])&&data[k]>=0))throw new Error('Invalid opening explorer response');
-    const result={...data,source};theoryCache.set(key,result);return structuredClone(result);
+    lastAsked = Date.now();
+    const url = new URL('https://explorer.lichess.ovh/' + source), ask = { fen, moves: 30, topGames: 0, ...(source === 'lichess' && { ratings: '2200,2500', speeds: 'blitz,rapid,classical', recentGames: 0 }) };
+    for (const [name, value] of Object.entries(ask)) url.searchParams.set(name, value);
+    const data = JSON.parse(await request(url, { signal, limit: 2 * 1024 * 1024 }));
+    if (!Array.isArray(data.moves) || !['white','draws','black'].every(k => Number.isFinite(data[k]) && data[k] >= 0)) throw new Error('Invalid opening explorer response');
+    return theoryAnswer({ ...data, source });
+  });
+  asking = answer.catch(() => {});
+  return answer;
+}
+/**
+ * Questions about positions, put one after the other in the background: `put(fen)` asks one. A failure that lasts
+ * ends the round. An outage says nothing about a line, and a server that is down is best left alone.
+ */
+export function createEnquiry(put, { signal, onAnswer }) {
+  const asked = new Set();
+  let queue = Promise.resolve(), heard = 0, failure = null;
+  async function next(fen) {
+    for (let tries = 1; !failure; tries++) {
+      try { await put(fen); heard++; return onAnswer?.(); } catch (error) {
+        // Asked too often, Lichess wants a minute's rest. A connection that dropped gets a second chance.
+        const busy = /HTTP 429/.test(error.message);
+        if (signal.aborted || tries > (busy ? 3 : 1)) failure = error; else await sleep(busy ? 60000 : 5000, signal);
+      }
+    }
+  }
+  return {
+    ask(fen) {
+      const key = positionKey(fen);
+      if (failure || asked.has(key)) return;
+      asked.add(key); queue = queue.then(() => next(fen));
+    },
+    /** Resolves when everything asked so far has been answered, or the round is over. */
+    settled: () => queue,
+    get asked() { return asked.size; }, get heard() { return heard; }, get failure() { return failure; },
+    get open() { return failure ? 0 : asked.size - heard; },
   };
-  const result=theoryQueue.then(task);theoryQueue=result.catch(()=>{});return result;
 }
 export { fetchArchive as fetchGames } from './archive.js';

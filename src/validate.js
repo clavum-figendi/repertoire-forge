@@ -126,14 +126,14 @@ export function cleanCache(cache) {
 export function cleanTheory(cache) {
   const out = {};
   if (!cache || typeof cache !== 'object') return out;
-  const n = v => Number.isFinite(v) && v >= 0 ? v : 0;
-  for (const [key, v] of Object.entries(cache).slice(0, 20000)) {
-    if (!v || !Array.isArray(v.moves)) continue;
-    out[key] = { source: String(v.source || ''), white: n(v.white), draws: n(v.draws), black: n(v.black),
-      moves: v.moves.slice(0, 60).filter(m => m && UCI.test(m.uci)).map(m => ({ uci: m.uci, san: String(m.san || m.uci), white: n(m.white), draws: n(m.draws), black: n(m.black) })) };
-  }
+  for (const [key, v] of Object.entries(cache).slice(0, 20000)) if (Array.isArray(v?.moves)) out[key] = theoryAnswer(v);
   return out;
 }
+const CASTLED = { e1h1: 'e1g1', e1a1: 'e1c1', e8h8: 'e8g8', e8a8: 'e8c8' };
+const games = v => Number.isFinite(v) && v >= 0 ? v : 0, results = v => ({ white: games(v.white), draws: games(v.draws), black: games(v.black) });
+/** What is kept of an answer from the opening explorer. It castles by taking the rook (e1h1); here the king goes to its square. */
+export const theoryAnswer = data => ({ source: String(data.source || ''), ...results(data),
+  moves: data.moves.slice(0, 60).filter(m => m && UCI.test(m.uci)).map(m => ({ uci: /^O-O/.test(m.san) && CASTLED[m.uci] || m.uci, san: String(m.san || m.uci), ...results(m) })) });
 export function boundedSettings(s) {
   const out = { ...DEFAULTS, cloudUrl: s.cloudUrl?.trim() ? cloudBase(s.cloudUrl.trim()) : DEFAULT_CLOUD_URL, maiaRating: Number(s.maiaRating || MAIA_RATING) };
   if (!maiaRatings.includes(out.maiaRating)) throw new Error('Invalid Maia Elo');

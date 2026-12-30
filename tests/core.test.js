@@ -233,3 +233,29 @@ test('a stored analysis cache makes regrowing only analyse new positions', async
   calls = 0; await backsolve(more, { evaluate, cache, settings: { depth: 18 } });
   assert.ok(calls > 0, 'deeper settings ignore shallower cached results');
 });
+const wellKnown = (...ucis) => ({ white: 500, draws: 500, black: 500, moves: ucis.map(uci => ({ uci, white: 100, draws: 100, black: 100 })) });
+test('a reference that takes time is asked only about moves the engine rejects, and the lines wait for its answer', async () => {
+  const g = importPgn('1. e4 e5 2. Nf3 Nc6 3. Bc4 Bc5 *\n\n1. e4 e5 2. Nf3 Nc6 3. Bc4 h6 *\n\n1. e4 c5 2. d4 cxd4 *\n\n1. e4 e5 2. Nf3 d6 *');
+  const italian = keyAfter('e4','e5','Nf3','Nc6'), morra = keyAfter('e4','c5');
+  const evaluate = table({ [keyAfter('e4','e5','Nf3','Nc6','Bc4')]: 40, [keyAfter('e4','c5','d4')]: 40, [keyAfter('e4','e5','Nf3','Nc6','Bc4','Bc5')]: -40, [keyAfter('e4','e5','Nf3','Nc6','Bc4','h6')]: 20 });
+  const cache = {}, theoryCache = {}, asked = [];
+  const run = () => backsolve(g, { evaluate, cache, theoryCache, ask: fen => asked.push(positionKey(fen)), annotate: false });
+  const first = await run();
+  assert.deepEqual(asked, [italian, italian, morra], 'nothing else is worth a question');
+  assert.deepEqual(first.graph.lines.map(l => [l.moves.length, l.pending]), [[4, true], [4, true], [2, true], [4, undefined]]);
+  assert.equal(first.stats.pending, 3); assert.equal(first.stats.mistakes, 0, 'a verdict that waits is no verdict');
+  // The reference vouches for 3.Bc4 but has never heard of 2.d4. Black's 3...h6 comes up only now.
+  Object.assign(theoryCache, { [italian]: wellKnown('f1c4', 'f1b5'), [morra]: wellKnown('g1f3') }); asked.length = 0;
+  await run();
+  assert.deepEqual(asked, [keyAfter('e4','e5','Nf3','Nc6','Bc4')]);
+  theoryCache[asked.pop()] = wellKnown('f8c5');
+  const last = await run();
+  assert.deepEqual(asked, []); assert.equal(last.stats.pending, 0); assert.equal(last.stats.analyzed, 0);
+  assert.deepEqual(last.mistakes.map(m => m.san).sort(), ['d4', 'h6']);
+  assert.equal(last.cards.find(c => c.id === italian).source, 'theory'); assert.equal(last.cards.find(c => c.id === g.root).source, 'your games');
+  assert.ok(Object.values(last.graph.nodes).every(n => !n.analysis && !n.theory), 'verdicts stay in the caches');
+  // Asked about every position first, it leads to the same repertoire.
+  const before = await backsolve(g, { evaluate, theory: async fen => theoryCache[positionKey(fen)] || wellKnown() });
+  const plain = r => ({ lines: r.graph.lines, mistakes: r.mistakes, cards: r.cards.map(({ source, due, ...c }) => c) });
+  assert.deepEqual(plain(last), plain(before));
+});

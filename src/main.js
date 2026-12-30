@@ -2,7 +2,7 @@ import { indexGames, filterGames } from './game-search.js';
 import { Position, START, cached, packMoves } from './position.js';
 import { positionKey, sanOf, backsolve, reviewCard, addMove, removeMove, pause } from './core.js';
 import { consolidate, repertoirePgn } from './consolidate.js';
-import { createEngine, getTheory, fetchGames } from './services.js';
+import { createEngine, createEnquiry, getTheory, fetchGames, sleep } from './services.js';
 import { exportAnki, exportCsv, download } from './export.js';
 import { startDrill, advanceDrill, drillChoices, chooseDrillReply } from './drill.js';
 import { helpMarkup, searchHelp } from './help.js';
@@ -297,8 +297,8 @@ function logo() {
 const taskBar = () => `<div class="taskbar" role="status">${taskStatus()}</div>`;
 function taskStatus() {
   const p = state.progress;
-  const text = p?.text || (p ? `${p.lines ?? 0} lines · ${p.analyzed ?? 0} analysed${p.reused ? ` · ${p.reused} remembered` : ''} · ${p.yourMistakes ?? 0} of your mistakes · ${p.opponentMistakes ?? 0} opponent slips` : 'Starting…');
-  const total = p?.totalLines, done = p?.lines;
+  const text = p?.text || (p ? `${plural(p.lines ?? 0, 'line')} · ${p.analyzed ?? 0} analysed${p.reused ? ` · ${p.reused} remembered` : ''} · ${p.yourMistakes ?? 0} of your mistakes · ${p.opponentMistakes ?? 0} opponent slips${p.asked ? ` · ${p.heard} of ${p.asked} look-ups` : ''}` : 'Starting…');
+  const total = p?.totalLines && p.totalLines + p.asked, done = total && p.lines + p.heard;
   return `<span class="spinner" aria-hidden="true"></span><div><b>${esc(state.task || 'Working')}</b><span id="progress">${esc(text)}</span>${total ? `<i class="meter"><i style="width:${Math.min(100, (100 * done) / total).toFixed(1)}%"></i></i>` : ''}</div><button type="button" class="link danger" data-action="cancel">Cancel</button>`;
 }
 function notify(message, error = false) {
@@ -340,7 +340,7 @@ function viewHome() {
   const source = state.sourceGraph || state.graph, played = openings(source, source.games, state.graph, you()), summary = reviewSummary(state.reviewLog, state.cards), busiest = Math.max(1, ...summary.days.map(d => d.count));
   const days = streak(state.reviewLog), unsaved = state.cards.length && Date.now() - (state.backupAt || state.grownAt) > 14 * 86400000;
   const pending = estimatePositions(), counting = pending === undefined, fresh = counting || pending > 0;
-  const missed = slips.reduce((n, m) => n + m.missed, 0), punished = slips.reduce((n, m) => n + m.punished, 0);
+  const missed = slips.reduce((n, m) => n + m.missed, 0), punished = slips.reduce((n, m) => n + m.punished, 0), forging = state.task === FORGING;
   return `
     <header class="page-head">
       <div><h1>${state.profile ? `${esc(state.profile.username)}’s repertoire` : 'Your repertoire'}</h1>
@@ -350,7 +350,7 @@ function viewHome() {
     <div class="home-grid">
       ${!state.cards.length || fresh || state.reforge || state.unfinished ? `<section class="card grow">
         <div>${icon('flame', 'big')}</div>
-        <div><h2>${state.unfinished ? 'Analysis paused' : fresh && state.cards.length ? 'New games to forge' : state.cards.length ? 'Repertoire out of date' : 'Forge your repertoire'}</h2><p>${state.unfinished ? `${plural(state.unfinished, 'game')} still to finish. Everything analysed so far is kept, so continuing picks up where it stopped.` : fresh ? `${counting ? 'Counting the positions' : pending > 100000 ? 'More than 100,000 positions' : `About ${pending.toLocaleString()} position${pending === 1 ? '' : 's'}`} to analyse${state.cards.length ? ' from your latest games' : ''}. You can keep using the app while it runs.` : state.reforge ? 'Your settings or lines changed since the last analysis. Positions already analysed are reused, so this is quick.' : 'Everything is analysed.'}</p></div>
+        <div><h2>${state.unfinished ? forging ? 'Analysis under way' : 'Analysis paused' : fresh && state.cards.length ? 'New games to forge' : state.cards.length ? 'Repertoire out of date' : 'Forge your repertoire'}</h2><p>${state.unfinished ? `${plural(state.unfinished, 'game')} still to finish. ${forging ? 'What is settled is ready to browse and train.' : 'Everything analysed so far is kept, so continuing picks up where it stopped.'}` : fresh ? `${counting ? 'Counting the positions' : pending > 100000 ? 'More than 100,000 positions' : `About ${pending.toLocaleString()} position${pending === 1 ? '' : 's'}`} to analyse${state.cards.length ? ' from your latest games' : ''}. You can keep using the app while it runs.` : state.reforge ? 'Your settings or lines changed since the last analysis. Positions already analysed are reused, so this is quick.' : 'Everything is analysed.'}</p></div>
         <button type="button" class="button primary" data-action="grow" ${occupied() || !(fresh || state.reforge || state.unfinished) ? 'disabled' : ''}>${icon('bolt')}${state.unfinished ? 'Continue' : fresh && state.cards.length ? 'Analyse new games' : state.cards.length ? 'Analyse again' : 'Start'}</button></section>` : ''}
       <section class="card train-cta ${q.length ? '' : 'calm'}">
         <h2>${q.length ? `${q.length} position${q.length === 1 ? '' : 's'} to train` : state.cards.length ? 'All caught up' : 'Training starts after analysis'}</h2>
@@ -775,7 +775,7 @@ function drillMarkup() {
 
 // ---------- Games ----------
 function gameRow({ g, line: pruned, color, outcome }) {
-  const leak = pruned?.mistakePly !== undefined ? `<span class="tag ${pruned.mistakeBy === 'you' ? 'bad' : 'good'}">${pruned.mistakeBy === 'you' ? 'your slip' : 'their slip'} move ${Math.floor(pruned.mistakePly / 2) + 1}</span>` : '';
+  const leak = pruned?.mistakePly !== undefined ? `<span class="tag ${pruned.mistakeBy === 'you' ? 'bad' : 'good'}">${pruned.mistakeBy === 'you' ? 'your slip' : 'their slip'} move ${Math.floor(pruned.mistakePly / 2) + 1}</span>` : pruned?.pending ? '<span class="tag">unfinished</span>' : '';
   return `<li data-key="${g.game}"><span class="result ${outcome}">${outcome ? outcome[0].toUpperCase() : esc(g.result || '*')}</span><span class="players">${color ? `<img src="./pieces/${color}k.svg" alt="${color === 'w' ? 'White' : 'Black'}">` : ''}<span><b>${esc(g.white || '?')}</b> – <b>${esc(g.black || '?')}</b>${g.opening || g.eco || g.variation ? `<small>${esc([g.eco, g.opening, g.variation].filter(Boolean).join(' · '))}</small>` : ''}</span></span>${leak}${pruned ? `<button type="button" class="link" data-open-game="${g.game}">${pruned.mistakePly !== undefined ? 'see slip' : 'see line'}</button>` : ''}${g.gameId ? `<a href="${esc(g.gameId)}" target="_blank" rel="noopener" class="link">open</a>` : ''}</li>`;
 }
 function gameControls() {
@@ -863,7 +863,7 @@ function settingsDialog() {
         ${num('depth', 'Stockfish depth', 4, 20, 1, 'Higher is slower and more accurate.')}
         ${num('mistakeCp', 'Mistake threshold (centipawns)', 1, 500, 1, '100 centipawns = 1 pawn. Moves that lose more than this count as mistakes.')}
         <label>Skip the first moves<input name="skipMoves" type="number" min="0" max="40" step="1" value="${Math.ceil(s.skipPlies / 2)}" required><small>Moves of each game accepted without an engine check: 0 checks everything, 5 starts at move 6. Saves time on openings you trust; mistakes inside the skipped moves are not found.</small></label>
-        <label>Opening reference<select id="theory-source" name="source">${[['masters', 'Lichess Masters'], ['lichess', 'Lichess 2200+ players'], ['book', 'Your own book PGN'], ['none', 'None (engine only)']].map(([k, l]) => `<option value="${k}" ${state.source === k ? 'selected' : ''}>${l}</option>`).join('')}</select><small>Well-known theory moves are accepted without engine checks.</small></label>
+        <label>Opening reference<select id="theory-source" name="source">${[['masters', 'Lichess Masters'], ['lichess', 'Lichess 2200+ players'], ['book', 'Your own book PGN'], ['none', 'None (engine only)']].map(([k, l]) => `<option value="${k}" ${state.source === k ? 'selected' : ''}>${l}</option>`).join('')}</select><small>Stockfish judges first. A move it rejects still counts as sound if the reference shows it is well known and scores normally.</small></label>
         <label class="file-line">${icon('book')}<span>${state.book ? `${state.book.games} book games loaded` : 'Import a book PGN'}</span><input type="file" id="book-file" accept=".pgn,.txt" class="sr-only"></label>
         <label>Maia rating<select name="maiaRating">${ratingOptions()}</select><small>Maia-2 groups ratings from 2000 upward. Choose 2100–2800 for individual Maia-3 predictions. Both players use the selected rating.</small></label>
         <details><summary>More analysis options</summary><div class="form-grid">
@@ -1103,36 +1103,72 @@ function bookTheory(fen) {
   const moves = (node?.edges || []).map(e => ({ ...e, white: e.white || 0, draws: e.draws || 0, black: e.black || 0 }));
   return { source: 'User PGN results', white: moves.reduce((n, m) => n + m.white, 0), draws: moves.reduce((n, m) => n + m.draws, 0), black: moves.reduce((n, m) => n + m.black, 0), moves };
 }
-async function reference(fen, source, signal) { try { return await getTheory(fen, source, signal); } catch (e) { throw new Error(`Theory unavailable (${source}): ${e.message}`); } }
+/** What an online reference has on a position: as remembered, or by asking. */
+async function reference(fen, source, signal) {
+  const answers = state.theoryCache[source] ||= {}, key = positionKey(fen);
+  if (!answers[key]) {
+    try { answers[key] = await getTheory(fen, source, signal); } catch (e) { throw new Error(`Theory unavailable (${source}): ${e.message}`); }
+    cacheRevision++;
+  }
+  return answers[key];
+}
+/** What has been learnt of a card. */
+const learnt = ({ due, interval, ease, repetitions, lapses, reviewed }) => ({ due, interval, ease, repetitions, lapses, reviewed });
+/** Take over what an analysis found. What has been learnt stays with its move, and the user where they are. */
+function adopt({ graph, cards, mistakes, stats }, games) {
+  const old = new Map(state.cards.map(c => [c.id, c])), training = state.view === 'train' ? currentReview() : null;
+  state.cards = cards.map(c => { const o = old.get(c.id); old.delete(c.id); return o?.uci === c.uci ? { ...c, ...learnt(o) } : c; });
+  // The cards of games that have to wait stay, or all that has been learnt of them would be lost.
+  if (stats.pending) state.cards.push(...old.values());
+  Object.assign(state, { graph, mistakes, grownAt: Date.now(), grownGames: games, reforge: false, unfinished: stats.pending, revision: state.revision + 1 });
+  contextCache.clear(); clampPath();
+  const stays = card => state.cards.some(c => c.id === card?.id && c.uci === card.uci);
+  if (stays(training)) state.reviewId = training.id; else Object.assign(state, { reviewId: null, answer: null, hint: false });
+  if (!stays(state.undo?.card)) state.undo = null;
+}
+const FORGING = 'Forging your repertoire';
+/**
+ * Analyse every game. Stockfish judges first. What it rejects is looked up in the opening reference meanwhile, at a
+ * second each, and the games that wait for an answer are finished in a pass of their own.
+ */
 async function grow() {
   const source = state.sourceGraph || state.graph;
   if (!source.games) return;
-  await backgroundTask('Forging your repertoire', async signal => {
-    if (state.source === 'book' && !state.book) throw new Error('No book loaded. Import a book PGN in Settings or choose another opening reference.');
-    if (state.source === 'book') await state.book.wake(signal);
-    const settings = { ...state.settings }, ref = state.source;
-    if (ref === 'none') settings.theoryPlies = 0;
-    const cache = state.analysisCache, theoryCache = ref === 'book' || ref === 'none' ? {} : (state.theoryCache[ref] ||= {});
-    updateProgress({ lines: 0, totalLines: (source.lines || []).length });
-    const checkpoint = checkpointer(15000);
-    const result = await backsolve(source, { settings, signal, cache, theoryCache,
-      onCacheChange: () => { cacheRevision++; },
-      evaluate: async (fen, s) => {
-        if (signal.aborted) throw new Error('Cancelled');
-        // Only the verdict is kept: the principal variations of every position would outweigh the repertoire.
-        const { bestMove, scoreCp, mate, depth, source } = await (await engine(signal)).evaluate(fen, s);
-        return mate === undefined ? { bestMove, scoreCp, depth, source } : { bestMove, scoreCp, mate, depth, source };
-      },
-      theory: ref === 'book' ? bookTheory : ref === 'none' ? undefined : fen => reference(fen, ref, signal),
-      onProgress: p => { updateProgress(p); checkpoint(); } });
-    const old = new Map(state.cards.map(c => [c.id, c]));
-    state.graph = result.graph;
-    state.cards = result.cards.map(c => { const o = old.get(c.id); return o && o.uci === c.uci ? { ...c, due: o.due, interval: o.interval, ease: o.ease, repetitions: o.repetitions, lapses: o.lapses, reviewed: o.reviewed } : c; });
-    state.mistakes = result.mistakes; state.grownAt = Date.now(); state.grownGames = source.games; state.path = []; state.inspection = null; state.undo = null; state.reviewId = null; state.answer = null; state.reforge = false; state.unfinished = result.stats.pending; contextCache.clear();
-    await save();
-    navigator.storage?.persist?.().catch(() => {});
-    const st = result.stats;
-    notify(`${st.pending ? `Paused after ${st.analyzed.toLocaleString()} new positions: ${plural(st.pending, 'game')} still to finish. Analyse again to continue where it stopped. So far` : 'Repertoire ready'}: ${state.cards.length} positions, ${st.yourMistakes} of your mistakes and ${st.opponentMistakes} opponent slips found.`);
+  await backgroundTask(FORGING, async signal => {
+    const ref = state.source, online = ref === 'masters' || ref === 'lichess', finished = state.cards.length > 0 && !state.unfinished, cache = state.analysisCache;
+    if (ref === 'book') {
+      if (!state.book) throw new Error('No book loaded. Import a book PGN in Settings or choose another opening reference.');
+      await state.book.wake(signal);
+    }
+    const settings = { ...state.settings, ...(ref === 'none' && { theoryPlies: 0 }) }, checkpoint = checkpointer(15000);
+    const report = p => { updateProgress({ ...p, asked: enquiry.asked, heard: enquiry.heard }); checkpoint(); };
+    const enquiry = createEnquiry(fen => reference(fen, ref, signal), { signal, onAnswer: report });
+    report({ lines: 0, totalLines: source.lines.length });
+    let analyzed = 0, result, heard;
+    do {
+      if (enquiry.open) {
+        // What is settled of a first repertoire can be used while the last answers come in.
+        if (!finished) { adopt(result, source.games); refresh(); save(); }
+        await Promise.race([enquiry.settled(), sleep(60000, signal)]);
+      }
+      const before = analyzed, again = Boolean(result);
+      result = null; heard = enquiry.heard;
+      result = await backsolve(source, { settings, signal, cache, theoryCache: online ? (state.theoryCache[ref] ||= {}) : {}, budget: 50000 - before, annotate: false,
+        onCacheChange: () => { cacheRevision++; },
+        evaluate: async (fen, s) => {
+          if (signal.aborted) throw new Error('Cancelled');
+          // Only the verdict is kept: the principal variations of every position would outweigh the repertoire.
+          const { bestMove, scoreCp, mate, depth, source } = await (await engine(signal)).evaluate(fen, s);
+          return mate === undefined ? { bestMove, scoreCp, depth, source } : { bestMove, scoreCp, mate, depth, source };
+        },
+        theory: ref === 'book' ? bookTheory : undefined, ask: online ? enquiry.ask : undefined,
+        onProgress: p => report(again ? { analyzed: before + p.analyzed } : p) });
+      analyzed += result.stats.analyzed;
+    } while (result.stats.pending && (enquiry.open || enquiry.heard > heard));
+    const { pending, yourMistakes, opponentMistakes } = result.stats, { failure } = enquiry;
+    if (!finished || !failure) { adopt(result, source.games); await save(); navigator.storage?.persist?.().catch(() => {}); }
+    if (failure) throw new Error(`${failure.message.replace(/\.?$/, '.')} ${finished ? 'Your repertoire is unchanged: try again' : `${plural(pending, 'game')} still to finish: continue on Home`} later, or choose another opening reference in Settings.`);
+    notify(`${pending ? `Paused after ${analyzed.toLocaleString()} new positions: ${plural(pending, 'game')} still to finish. Analyse again to continue where it stopped. So far` : 'Repertoire ready'}: ${state.cards.length} positions, ${yourMistakes} of your mistakes and ${opponentMistakes} opponent slips found.`);
   });
 }
 async function importRemote({ platform, username }, sync = false) {
@@ -1488,7 +1524,7 @@ async function runAction(action) {
     help: () => { const help = openDialog(settingsDialog()).querySelector('.help'); help.open = true; $('#help-search').focus({ preventScroll: true }); },
     'undo-grade': async () => {
       const u = state.undo; if (!u) return;
-      state.cards = state.cards.map(c => c.id === u.card.id ? u.card : c); state.reviewLog.pop();
+      state.cards = state.cards.map(c => c.id === u.card.id ? { ...c, ...learnt(u.card) } : c); state.reviewLog.pop();
       state.session.done--; state.session.right -= u.right;
       Object.assign(state, { undo: null, reviewId: u.card.id, answer: null, hint: false, view: 'train', trainMode: 'review' });
       await commit();

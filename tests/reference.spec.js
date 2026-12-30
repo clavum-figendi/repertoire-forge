@@ -1,0 +1,67 @@
+import { test, expect } from '@playwright/test';
+
+/** Opens the app with a stand-in for the opening explorer; returns the positions it is asked about. */
+async function open(page, answer) {
+  const asked = [];
+  await page.route('https://explorer.lichess.ovh/**', async route => { asked.push(new URL(route.request().url()).searchParams.get('fen')); await answer(route); });
+  await page.goto('/'); await page.waitForFunction(() => window.__forgeReady);
+  return asked;
+}
+async function settings(page, values) {
+  await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  for (const [name, value] of Object.entries(values)) { const field = page.locator(`#settings-form [name="${name}"]`); await (name === 'source' ? field.selectOption(value) : field.fill(String(value))); }
+  await page.getByRole('button', { name: 'Save', exact: true }).click();
+}
+const analyse = page => page.locator('.grow [data-action="grow"]').click();
+const finished = page => expect(page.locator('.taskbar')).toHaveCount(0, { timeout: 60000 });
+const heading = page => page.locator('.grow h2');
+const cards = page => page.evaluate(() => new Promise(resolve => { const open = indexedDB.open('repertoire-forge', 1); open.onsuccess = () => { const read = open.result.transaction('state').objectStore('state').get('workspace'); read.onsuccess = () => { open.result.close(); resolve(read.result.cards); }; }; }));
+
+test('Lichess is asked only about moves Stockfish rejects, and what is settled can be trained meanwhile', async ({ page }) => {
+  let answer; const hold = new Promise(resolve => { answer = resolve; });
+  const asked = await open(page, async route => { await hold; await route.fulfill({ json: { white: 900, draws: 900, black: 900, moves: [] } }); });
+  await page.getByRole('button', { name: 'try sample games' }).click();
+  await settings(page, { depth: 8 }); await analyse(page);
+  await expect(heading(page)).toHaveText('Analysis under way', { timeout: 60000 });
+  await expect(page.locator('#progress')).toContainText(/· 0 of \d look-ups/);
+  // The card on the table stays there while the last games are finished.
+  await page.locator('[data-action="start-review"]').click(); await page.keyboard.press('Space');
+  const shown = await page.locator('.answer-line').textContent();
+  answer(); await finished(page);
+  await expect(page.locator('#notification')).toContainText('Repertoire ready');
+  await expect(page.locator('.answer-line')).toHaveText(shown);
+  await page.keyboard.press('3'); await expect(page.locator('.progress-line')).toContainText('1 done');
+  expect(asked.length).toBeGreaterThan(0); expect(asked.length).toBeLessThan(9); expect(new Set(asked).size).toBe(asked.length);
+  // Answers are remembered: neither another analysis nor a look at the database asks again.
+  const before = asked.length;
+  await page.locator('.nav [data-view="games"]').click(); await page.locator('[data-action="grow"]').click(); await finished(page);
+  await expect(page.locator('.game-list .tag', { hasText: 'unfinished' })).toHaveCount(0);
+  expect(asked.length).toBe(before);
+  await page.locator('.nav [data-view="repertoire"]').click();
+  const look = async () => { await page.locator('.deeper summary').click(); await page.locator('[data-action="theory"]').click(); await expect(page.locator('#insight')).toContainText('Masters'); };
+  await look(); await page.keyboard.press('ArrowRight'); await page.keyboard.press('ArrowLeft'); await look();
+  expect(asked.length).toBe(before + 1);
+});
+
+test('without the reference the settled games are kept, and a finished repertoire is left alone', async ({ page }) => {
+  await open(page, route => route.abort());
+  await page.getByRole('button', { name: 'try sample games' }).click();
+  await settings(page, { depth: 8 }); await analyse(page); await finished(page);
+  await expect(page.getByRole('alert')).toContainText(/Theory unavailable \(masters\).*still to finish: continue on Home later/);
+  await expect(heading(page)).toHaveText('Analysis paused'); await expect(page.locator('.train-cta h2')).toContainText('to train');
+  await page.locator('.nav [data-view="games"]').click(); await expect(page.locator('.game-list .tag', { hasText: 'unfinished' })).not.toHaveCount(0);
+  // Under a stricter threshold more games have to wait. Their cards stay, and what has been learnt of them.
+  await page.locator('.nav [data-view="train"]').click(); await page.keyboard.press('Space'); await page.keyboard.press('4');
+  await expect.poll(async () => (await cards(page)).filter(card => card.reviewed).length).toBe(1);
+  const settled = await cards(page), learnt = list => list.filter(card => settled.some(({ id }) => id === card.id)).map(({ id, uci, due, reviewed }) => [id, uci, reviewed && due]).sort();
+  await page.locator('.nav [data-view="home"]').click();
+  await settings(page, { mistakeCp: 1 }); await analyse(page); await finished(page);
+  await expect(page.locator('.grow')).toContainText('5 games still to finish'); expect(learnt(await cards(page))).toEqual(learnt(settled));
+  await settings(page, { source: 'none', mistakeCp: 25 }); await analyse(page); await finished(page);
+  await expect(page.locator('#notification')).toContainText('Repertoire ready'); await expect(heading(page)).toHaveCount(0);
+  const known = await page.locator('.sides').innerText();
+  // From here on it is outdated, not unfinished: the next attempt may fail without touching it.
+  await settings(page, { source: 'lichess' }); await analyse(page); await finished(page);
+  await expect(page.getByRole('alert')).toContainText(/Theory unavailable \(lichess\).*Your repertoire is unchanged/);
+  await expect(heading(page)).toHaveText('Repertoire out of date'); expect(await page.locator('.sides').innerText()).toBe(known);
+});

@@ -32,6 +32,13 @@
 - Adding a PGN to an archive changes a copy that shares every position it does not touch (`forkGraph` in `src/core.js`) instead of a full copy.
 - A game whose FEN header is shortened, or names an en-passant square no pawn can use, starts from the right position in the explorer.
 - A PGN file that opens with a game without moves, followed only by games from set-up positions, gives a graph that includes its start position again.
+- **The first analysis no longer waits for Lichess.** Every opening position used to be looked up before Stockfish saw it, one every 1.1 s. Now Stockfish judges first and only moves it rejects are looked up, in the background, while it goes on with the next game. Thirty games take 19 s on a desktop instead of 5 min 24 s (16 look-ups instead of 295), and the first positions can be trained after 7 s, while the last answers come in. The same moves are accepted as before; fewer are labelled "Book move", because most never needed the book.
+- Look-ups go on at the same pace in a background tab, where a page's own timers ring late, in the end only once a minute.
+- If the opening reference cannot be reached, a first analysis keeps every game it could finish and the rest wait for Continue; it used to end without a result. A finished repertoire stays as it is. A dropped connection gets a second try, and a rate limit a minute of rest.
+- Castling counts as theory. The explorer writes it as king takes rook (`e1h1`), which never matched the move in the game.
+- An analysis that ends in the background leaves you where you are: the card you are answering, the last grade to undo and the position in the explorer stay. It used to start all of them over.
+- A paused analysis keeps the cards of games it has not finished, with their review progress. Games that wait are marked "unfinished" in Games.
+- *Opening database* answers from what is remembered, also offline. Verdicts and look-ups are stored once, no longer a second time with every position of the repertoire.
 
 ## 0.4.0
 
