@@ -72,6 +72,7 @@ h2 { font-size: 17px; font-weight: 640; letter-spacing: -.005em; }
 .lead { font-size: 18px; color: var(--muted); max-width: 54ch; }
 .muted { color: var(--muted); }
 .fine { color: var(--faint); font-size: 13px; }
+#lichess-account .fine { margin-top: 6px; }
 .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .row.end { justify-content: flex-end; }
 .row-between { display: flex; align-items: center; justify-content: space-between; gap: 10px; }

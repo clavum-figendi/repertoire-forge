@@ -84,7 +84,7 @@ test('without the reference the settled games are kept, and a finished repertoir
   await page.unroute('https://explorer.lichess.org/**'); let refused = 0;
   await page.route('https://explorer.lichess.org/lichess?**', route => { refused++; return route.fulfill({ status: 401 }); });
   await settings(page, { source: 'lichess' }); await analyse(page); await finished(page);
-  await expect(page.getByRole('alert')).toContainText(/Theory unavailable \(lichess\).*signed-in Lichess users only.*Your repertoire is unchanged/); expect(refused, 'a refusal is final').toBe(1);
+  await expect(page.getByRole('alert')).toContainText(/Theory unavailable \(lichess\).*sign in with Lichess in Settings.*Your repertoire is unchanged/); expect(refused, 'a refusal is final').toBe(1);
   await page.reload(); await page.waitForFunction(() => window.__forgeReady);
   await expect(heading(page)).toHaveText('Repertoire out of date'); expect(await page.locator('.sides').innerText()).toBe(known);
 });

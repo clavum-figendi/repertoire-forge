@@ -1,4 +1,5 @@
 import { inspectPgn } from './core.js';
+import { lichessFetch } from './lichess.js';
 
 const CONTROLS = ['bullet', 'blitz', 'rapid', 'classical'];
 const RECORD_LIMIT = 2 * 1024 * 1024;
@@ -21,9 +22,9 @@ function optionsFor(options) {
   return { ...options, maxGames, minMoves, timeControls, since:start, until:end };
 }
 
-async function* chunks(url, signal, accept) {
+async function* chunks(url, signal, accept, get = fetch) {
   signal?.throwIfAborted();
-  const response = await fetch(url, {signal, headers:{Accept:accept}});
+  const response = await get(url, {signal, headers:{Accept:accept}});
   if (!response.ok) throw new Error(`Public API returned HTTP ${response.status}${response.status === 429 ? ' (rate limited; please retry later)' : ''}`);
   if (!response.body) throw new Error('Public API returned no response body');
   const reader = response.body.getReader(), decoder = new TextDecoder();
@@ -51,7 +52,7 @@ function parseRecord(text) {
 
 async function* ndjson(url, signal) {
   let pending = '';
-  for await (const chunk of chunks(url, signal, 'application/x-ndjson')) {
+  for await (const chunk of chunks(url, signal, 'application/x-ndjson', lichessFetch)) {
     pending += chunk;
     let end;
     while ((end = pending.indexOf('\n')) >= 0) {

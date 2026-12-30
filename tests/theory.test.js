@@ -57,7 +57,7 @@ test('a refusal is not asked again', async t => {
   t.mock.method(globalThis, 'fetch', async () => { tried++; return new Response('', { status: 401 }); });
   const enquiry = createEnquiry(fen => getTheory(fen, 'lichess'), { signal: new AbortController().signal });
   enquiry.ask(START); await pass(1100); await enquiry.settled();
-  assert.equal(tried, 1); assert.match(enquiry.failure.message, /HTTP 401 \(open to signed-in Lichess users only\)/);
+  assert.equal(tried, 1); assert.match(enquiry.failure.message, /HTTP 401 \(open to signed-in users only: sign in with Lichess in Settings\)/);
 });
 
 test('a pause ends early when the work is cancelled', async t => {

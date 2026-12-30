@@ -1,6 +1,7 @@
 import { Position } from './position.js';
 import { positionKey } from './core.js';
 import { theoryAnswer } from './validate.js';
+import { lichessFetch } from './lichess.js';
 
 const BASE = import.meta.env?.BASE_URL || './';
 const ENGINE = 'engine/stockfish-17.1-lite-single-03e3232.js';
@@ -104,7 +105,7 @@ export function sleep(ms, signal) {
   });
 }
 
-const REFUSALS = { 401: ' (open to signed-in Lichess users only)', 429: ' (rate limited; please retry later)' };
+const REFUSALS = { 401: ' (open to signed-in users only: sign in with Lichess in Settings)', 429: ' (rate limited; please retry later)' };
 async function boundedResponse(response, limit, signal) {
   if (!response.ok) throw new Error(`Public API returned HTTP ${response.status}${REFUSALS[response.status] || ''}`);
   const reader=response.body.getReader(); const chunks=[]; let size=0;
@@ -115,7 +116,7 @@ async function boundedResponse(response, limit, signal) {
 async function request(url, {signal,limit=30*1024*1024,accept='application/json'}={}) {
   const timed = AbortSignal.timeout(90000);
   const combined = signal ? AbortSignal.any([signal,timed]) : timed;
-  return boundedResponse(await fetch(url,{signal:combined,headers:{Accept:accept}}),limit,combined);
+  return boundedResponse(await lichessFetch(url,{signal:combined,headers:{Accept:accept}}),limit,combined);
 }
 let asking = Promise.resolve(), lastAsked = 0;
 /** What an online database has on a position. One question at a time, at least 1.1 seconds after the last. */

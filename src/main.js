@@ -9,6 +9,7 @@ import { helpMarkup, searchHelp } from './help.js';
 import { predictMaia, releaseMaia, maiaRatings, models, modelFor, ratingLabel, MAIA_RUNTIME_BYTES, MAIA_RATING } from './maia.js';
 import { Archive, importPgnGently } from './archive-workspace.js';
 import { cloudBase, cloudRequest, DEFAULT_CLOUD_URL } from './cloud-client.js';
+import { account, signIn, completeSignIn, signOut } from './lichess.js';
 import { mountBoard, miniBoard } from './board.js';
 import { paint } from './dom.js';
 import { wdlPercentages, variationText } from './analysis-display.js';
@@ -383,7 +384,7 @@ function viewHome() {
     ${unsaved ? `<p class="backup-nudge">${icon('info')}<span>Your work lives only in this browser${state.backupAt ? ` and the last backup is from ${esc(ago(state.backupAt))}` : ' and has never been backed up'}.</span><button type="button" class="link" data-action="backup-now">Download a backup</button></p>` : ''}`;
 }
 function connectForm(compact = false) {
-  const p = state.profile || { platform: 'lichess', username: '' };
+  const p = state.profile || { platform: 'lichess', username: account()?.username };
   return `<form class="connect ${compact ? 'compact' : ''}" id="connect-form">
     <div class="platforms" role="radiogroup" aria-label="Platform">
       <label><input type="radio" name="platform" value="lichess" ${p.platform !== 'chesscom' ? 'checked' : ''}><span>Lichess</span></label>
@@ -848,6 +849,12 @@ function openDialog(html) {
   dialog.showModal();
   return dialog;
 }
+function lichessAccount() {
+  const user = account();
+  return user ? `<div class="row-between"><span>Signed in to Lichess as <b>${esc(user.username)}</b></span><button type="button" class="button small" data-action="sign-out">Sign out</button></div>`
+    : `<button type="button" class="button small" data-action="sign-in" ${occupied() ? 'disabled' : ''}>Sign in with Lichess</button>
+      <p class="fine">Optional. It opens the 2200+ player database as an opening reference and downloads your own games faster. You sign in on lichess.org: this app never sees your password and asks for no permissions.</p>`;
+}
 function settingsDialog() {
   const s = state.settings;
   const num = (k, label, min, max, step, hint = '') => `<label>${label}<input name="${k}" type="number" min="${min}" max="${max}" step="${step}" value="${esc(s[k])}" required>${hint ? `<small>${hint}</small>` : ''}</label>`;
@@ -857,6 +864,7 @@ function settingsDialog() {
       ${helpMarkup()}
       <section><h3>You</h3>
         <label>Your username<input name="username" maxlength="40" value="${esc(s.username)}" placeholder="Name as it appears in your PGNs"><small>Only your moves become repertoire; the other side’s moves become replies to prepare for.</small></label>
+        <div id="lichess-account" aria-live="polite">${lichessAccount()}</div>
         <label>Train<select name="trainSide">${[['both', 'Both colours'], ['white', 'White only'], ['black', 'Black only']].map(([k, l]) => `<option value="${k}" ${s.trainSide === k ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
         ${num('newPerDay', 'New positions per day', 0, 500, 1)}
       </section>
@@ -864,7 +872,7 @@ function settingsDialog() {
         ${num('depth', 'Stockfish depth', 4, 20, 1, 'Higher is slower and more accurate.')}
         ${num('mistakeCp', 'Mistake threshold (centipawns)', 1, 500, 1, '100 centipawns = 1 pawn. Moves that lose more than this count as mistakes.')}
         <label>Skip the first moves<input name="skipMoves" type="number" min="0" max="40" step="1" value="${Math.ceil(s.skipPlies / 2)}" required><small>Moves of each game accepted without an engine check: 0 checks everything, 5 starts at move 6. Saves time on openings you trust; mistakes inside the skipped moves are not found.</small></label>
-        <label>Opening reference<select id="theory-source" name="source">${[['masters', 'Lichess Masters'], ['lichess', 'Lichess 2200+ players (unavailable: Lichess asks for a login)'], ['book', 'Your own book PGN'], ['none', 'None (engine only)']].map(([k, l]) => `<option value="${k}" ${state.source === k ? 'selected' : ''}>${l}</option>`).join('')}</select><small>Stockfish judges first. A move it rejects still counts as sound if the reference shows it is well known and scores normally. With your own book it is enough that your move is in it.</small></label>
+        <label>Opening reference<select id="theory-source" name="source">${[['masters', 'Lichess Masters'], ['lichess', 'Lichess 2200+ players (needs the Lichess sign-in)'], ['book', 'Your own book PGN'], ['none', 'None (engine only)']].map(([k, l]) => `<option value="${k}" ${state.source === k ? 'selected' : ''}>${l}</option>`).join('')}</select><small>Stockfish judges first. A move it rejects still counts as sound if the reference shows it is well known and scores normally. With your own book it is enough that your move is in it.</small></label>
         <label class="file-line">${icon('book')}<span>${state.book ? `${state.book.games} book games loaded` : 'Import a book PGN'}</span><input type="file" id="book-file" accept=".pgn,.txt" class="sr-only"></label>
         <label>Maia rating<select name="maiaRating">${ratingOptions()}</select><small>Maia-2 groups ratings from 2000 upward. Choose 2100–2800 for individual Maia-3 predictions. Both players use the selected rating.</small></label>
         <details><summary>More analysis options</summary><div class="form-grid">
@@ -1451,14 +1459,17 @@ const INPUTS = {
 const SUBMITS = {
   'connect-form': form => { const d = new FormData(form); importRemote({ platform: d.get('platform'), username: String(d.get('username')).trim() }); },
   'settings-form': async form => {
-    try {
-      const values = Object.fromEntries(new FormData(form)), before = state.settings;
-      const outdated = recut({ source: values.source, settings: boundedSettings({ ...values, skipPlies: 2 * Number(values.skipMoves), theme: values.theme || before.theme, boardTheme: values.boardTheme || before.boardTheme }) });
-      if (before.maiaRating !== state.settings.maiaRating && state.inspection) delete state.inspection.maia;
-      await commit(); notify(outdated ? 'Settings saved. Analyse again on Home to apply them to your repertoire.' : 'Settings saved.');
-    } catch (error) { notify(error.message, true); }
+    try { notify(await saveSettings(form) ? 'Settings saved. Analyse again on Home to apply them to your repertoire.' : 'Settings saved.'); } catch (error) { notify(error.message, true); }
   },
 };
+/** Take over the form, which closes it; true if that leaves the repertoire out of date. */
+async function saveSettings(form) {
+  const values = Object.fromEntries(new FormData(form)), before = state.settings;
+  const outdated = recut({ source: values.source, settings: boundedSettings({ ...values, skipPlies: 2 * Number(values.skipMoves), theme: values.theme || before.theme, boardTheme: values.boardTheme || before.boardTheme }) });
+  if (before.maiaRating !== state.settings.maiaRating && state.inspection) delete state.inspection.maia;
+  await commit();
+  return outdated;
+}
 const CLICKABLE = Object.keys(CLICKS).map(name => `[data-${name.replace(/[A-Z]/g, c => '-' + c.toLowerCase())}]`).join();
 document.addEventListener('click', e => {
   const el = e.target.closest?.(CLICKABLE);
@@ -1524,6 +1535,9 @@ async function runAction(action) {
     dismiss: () => { Object.assign(state, { error: '', notice: '', storageError: '' }); renderNotice(); },
     reload: () => location.reload(),
     settings: () => openDialog(settingsDialog()),
+    // The page is left for lichess.org: what has been changed in the form is saved first.
+    'sign-in': async () => { const form = $('#settings-form'); if (form.reportValidity()) { await saveSettings(form); await signIn(); } },
+    'sign-out': async () => { await signOut(); paint($('#lichess-account'), lichessAccount()); },
     'close-dialog': () => document.querySelectorAll('dialog[open]').forEach(d => d.close()),
     'export-dialog': () => openExport(), 'export-side': () => openExport(state.side),
     'export-copy': async () => { await copyText(exported.pgn); $('#export-stats').textContent = 'PGN copied to the clipboard.'; },
@@ -1558,7 +1572,7 @@ async function runAction(action) {
     'export-anki': async () => { download('repertoire-forge.apkg', await exportAnki(activeCards()), 'application/octet-stream'); notify('Anki deck downloaded.'); },
     backup, 'backup-now': backup,
     reset: async () => {
-      if (occupied() || !confirm('Reset local workspace? This deletes games, repertoire, username, profile, PGN draft, archive filters, dismissals and review progress. Engine settings, theme and reference book are kept. Download a backup first. Any cloud job stays on the server; delete it through Games → Filters and large archives → Delete cloud job.')) return;
+      if (occupied() || !confirm('Reset local workspace? This deletes games, repertoire, username, profile, PGN draft, archive filters, dismissals and review progress. Engine settings, theme, reference book and your Lichess sign-in are kept. Download a backup first. Any cloud job stays on the server; delete it through Games → Filters and large archives → Delete cloud job.')) return;
       Object.assign(state, { graph: blankGraph(), sourceGraph: null, cards: [], mistakes: [], path: [], inspection: null, profile: null, draft: '', archive: null, dismissed: [], dismissedPositions: {}, showDismissed: false, leakSearch: '', leakSort: 'cost', leakLimit: 100, analysisCache: {}, theoryCache: {}, reviewLog: [], reviewId: null, answer: null, hint: false, undo: null, trainFocus: 'all', cram: null, session: {done:0,right:0}, drill: null, view: 'home', tree: 'all', flipped: false, ...gameDefaults, backupAt: 0, grownGames: 0, grownAt: 0, reforge: false, unfinished: 0, revision: state.revision + 1, settings: {...state.settings,username:''} });
       contextCache.clear(); cacheRevision++; await commit(); notify('Local workspace cleared. Engine settings, theme and book kept. Cloud jobs are unchanged; delete through Games.');
     },
@@ -1631,6 +1645,8 @@ async function init() {
   }
   window.__forgeReady = true;
   registerOffline();
+  try { const username = await completeSignIn(); if (username) notify(`Signed in to Lichess as ${username}. Its 2200+ player database is open to you now: choose it in Settings → Opening reference.`); }
+  catch (e) { notify(`Lichess sign-in failed: ${e.message}. You can try again in Settings.`, true); }
 }
 // A failure in any handler is reported instead of leaving a control that silently does nothing.
 addEventListener('unhandledrejection', e => { if (window.__forgeReady && $('#notification')) notify(`Something went wrong: ${e.reason?.message || e.reason}`, true); });
