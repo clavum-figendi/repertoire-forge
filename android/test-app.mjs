@@ -19,7 +19,7 @@ async function open(command = `am start -W -n ${APP}/.MainActivity`) {
 }
 const step = message => console.log(`${((performance.now()) / 1000).toFixed(0).padStart(4)} s  ${message}`);
 
-await shell('settings put secure show_ime_with_hard_keyboard 1');
+await shell('settings put secure show_ime_with_hard_keyboard 1'); await shell('settings put global hide_error_dialogs 1'); // a busy emulator complains about its own launcher
 let page = await open();
 const { chrome } = await page.evaluate(() => ({ chrome: navigator.userAgent.match(/Chrome\/(\d+)/)[1] }));
 const [, width, height] = (await shell('wm size')).match(/(\d+)x(\d+)/).map(Number), tall = () => page.evaluate(() => innerHeight * devicePixelRatio);
