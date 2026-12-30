@@ -1,0 +1,47 @@
+name: Android APK
+on:
+  push:
+    branches: [main]
+    paths: ['android/**', 'src/**', 'public/**', 'index.html', 'vite.config.js', 'package.json', 'package-lock.json', 'tools/build_android.py', 'RELEASE.md', '.github/workflows/android.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - run: npm ci && npm run build
+      - run: python3 tools/build_android.py
+      - name: Enable KVM
+        run: sudo chmod 666 /dev/kvm
+      - name: Use the app on Android 15
+        uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          script: adb install --no-streaming release/*.apk && node android/test-app.mjs
+      # release.yml publishes this very file, under the release key.
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: apk
+          path: |
+            release/*.apk
+            RELEASE.md
+          if-no-files-found: error
+          retention-days: 90

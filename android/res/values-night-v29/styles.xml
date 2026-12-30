@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- With a dark theme here the page's "Auto" follows the system. -->
+    <style name="App" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#11151c</item>
+        <item name="android:statusBarColor">#11151c</item>
+    </style>
+</resources>

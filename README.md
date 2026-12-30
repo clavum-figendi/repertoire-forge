@@ -60,18 +60,18 @@ The production build is static and needs no server or paid API. Install it as a 
 
 ## Android
 
-Install the accompanying APK by allowing installation from your chosen file manager. Package `org.repertoireforge.app`, minimum Android 8/API 26. A current Android System WebView **Chromium 120+** is required (modern JS, WASM, AbortSignal APIs). The web app and engine are bundled; cold launch does not require hosting. Internet permission is used only for public chess APIs. The app requests no account credentials, microphone or broad storage access. System document pickers import PGN and save exports.
+Install the APK from the [latest release](https://github.com/clavum-figendi/repertoire-forge/releases/latest), allowing installation from your browser or file manager. Package `org.repertoireforge.app`, minimum Android 8 (API 26), with Android System WebView **Chromium 120+** (modern JS, WASM, AbortSignal APIs). The web app, the engine and the Maia models are bundled, so it starts without a network; internet permission is used only for the public chess APIs and the optional cloud backend. It asks for no microphone or storage access. The system's document picker imports PGN files and saves exports, and signing in with Lichess happens in your browser.
 
-The APK is **development-signed**, not a Play Store production release. A stable development identity is retained outside this source package. Build/signature/asset checks are separate from Android runtime testing; consult `VERIFICATION.md` for actual results. No physical-device runtime claim is made.
-
-Rebuild with JDK17 and Android SDK35/build-tools35 installed:
+Build it with JDK 17, Android SDK 35 and build-tools 35 (plain javac, aapt, d8, zipalign and apksigner, no Gradle):
 
     npm ci && npm run build
     export JAVA_HOME=/path/to/jdk17
     export ANDROID_HOME=/path/to/android-sdk
     python3 tools/build_android.py
 
-The build script uses standard javac/aapt/d8/zipalign/apksigner directly (no Gradle download). It generates a development keystore outside the repository on first use. That signing identity is not included in source or release archives.
+The script signs with a development key that it makes outside the repository on first use. `node android/test-app.mjs` then uses the installed app on an emulator, as `.github/workflows/android.yml` does for every push to `main` that touches the app.
+
+To release, raise `version` in `package.json` (Android's version code follows from it), write the notes in `RELEASE.md`, push, and once that workflow is green start **Actions → Release the Android app**. It puts the release key on the tested APK and publishes it. The key is the repository secret `FORGE_SIGNING_KEY`: the password of a PKCS #12 keystore, a colon, and the keystore in Base64. Keep a copy; without the key no update installs over an earlier version.
 
 ## Scope and caveats
 

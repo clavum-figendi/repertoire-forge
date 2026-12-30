@@ -1,0 +1,50 @@
+name: Release the Android app
+# By hand: Actions → Release the Android app → Run workflow. It takes the last APK of main that passed the tests in
+# android.yml, puts the release key on it and publishes it with the notes in RELEASE.md.
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish it (without this, the release is only rehearsed)
+        type: boolean
+        default: true
+permissions:
+  contents: read
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Fetch the last APK that passed its tests
+        run: |
+          read -r run commit < <(gh run list --workflow android.yml --branch main --status success --limit 1 --json databaseId,headSha --jq '.[] | "\(.databaseId) \(.headSha)"')
+          gh run download "$run" --name apk
+          echo "COMMIT=$commit" >> "$GITHUB_ENV"
+      - name: Sign it
+        env:
+          # The password of a PKCS #12 keystore, a colon, and the keystore in Base64.
+          KEY: ${{ secrets.FORGE_SIGNING_KEY }}
+          SIGNER: 07db6e9ac8e4ae70c9fa8b018a4be8b2e96da353e050f27c1eaba21545532525
+        run: |
+          KEY=$(tr -d '[:space:]' <<< "$KEY"); export PASSWORD=${KEY%%:*} PATH="$ANDROID_HOME/build-tools/35.0.0:$PATH"
+          test -n "$KEY" || { echo '::error::The secret FORGE_SIGNING_KEY is missing (Settings → Secrets and variables → Actions).'; exit 1; }
+          trap "echo '::error::Signing failed. Is FORGE_SIGNING_KEY the whole key of this app?'" ERR
+          tested=$(ls release/*.apk) apk=$(basename release/*.apk) keystore=$(mktemp); trap 'rm -f "$keystore"' EXIT
+          base64 --decode <<< "${KEY#*:}" > "$keystore"
+          apksigner sign --ks "$keystore" --ks-pass env:PASSWORD --out "$apk" "$tested"
+          # Phones refuse an update that is signed with another key than the version before.
+          apksigner verify --print-certs "$apk" | tee signature
+          grep -q "certificate SHA-256 digest: $SIGNER" signature
+          sha256sum "$apk" | tee SHA256SUMS
+          echo "APK=$apk" >> "$GITHUB_ENV"
+      - name: Publish it
+        if: inputs.publish
+        run: |
+          version=${APK%.apk}; tail -n +2 RELEASE.md > notes.md
+          gh release create "v${version##*-}" "$APK" SHA256SUMS --target "$COMMIT" --title "$(head -1 RELEASE.md | sed 's/^# //')" --notes-file notes.md

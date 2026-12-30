@@ -3,13 +3,19 @@ package org.repertoireforge.app;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
+import android.graphics.Color;
+import android.graphics.Insets;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.util.Base64;
+import android.view.WindowInsets;
 import android.webkit.*;
+import android.widget.FrameLayout;
 import android.widget.Toast;
 import java.io.*;
 import java.util.*;
+import java.util.regex.*;
 
 /** Bundled HTTPS origin; network allowed only for public chess APIs. */
 public class MainActivity extends Activity {
@@ -35,8 +41,8 @@ public class MainActivity extends Activity {
     private boolean api(Uri uri) { return "https".equals(uri.getScheme()) && Arrays.asList("explorer.lichess.org", "lichess.org", "api.chess.com", CLOUD_HOST).contains(uri.getHost()); }
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        getWindow().setStatusBarColor(0xffedf0e8);
         web = new WebView(this);
+        web.setBackgroundColor(Color.TRANSPARENT); // the window has the page's colour until the page is there
         WebView.setWebContentsDebuggingEnabled(false);
         WebSettings settings = web.getSettings();
         settings.setJavaScriptEnabled(true); settings.setDomStorageEnabled(true);
@@ -53,7 +59,7 @@ public class MainActivity extends Activity {
             @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
                 if (HOST.equals(request.getUrl().getHost()) && "https".equals(request.getUrl().getScheme())) return false;
                 if (request.isForMainFrame() && "https".equals(request.getUrl().getScheme())) {
-                    try { startActivity(new Intent(Intent.ACTION_VIEW, request.getUrl())); } catch (Exception ignored) {}
+                    open(request.getUrl());
                 }
                 return true;
             }
@@ -75,8 +81,35 @@ public class MainActivity extends Activity {
             @Override public boolean onJsAlert(WebView view,String url,String message,JsResult result){new AlertDialog.Builder(MainActivity.this).setMessage(message).setPositiveButton("OK",(d,w)->result.confirm()).setOnCancelListener(d->result.cancel()).show();return true;}
             @Override public boolean onJsConfirm(WebView view,String url,String message,JsResult result){new AlertDialog.Builder(MainActivity.this).setMessage(message).setPositiveButton("Continue",(d,w)->result.confirm()).setNegativeButton("Cancel",(d,w)->result.cancel()).setOnCancelListener(d->result.cancel()).show();return true;}
         });
-        setContentView(web);
-        web.loadUrl("https://"+HOST+"/index.html");
+        FrameLayout frame = new FrameLayout(this);
+        frame.addView(web);
+        // Android 15 draws apps behind the system bars and the keyboard. A WebView ignores padding, so a frame makes room.
+        if (Build.VERSION.SDK_INT >= 30) frame.setOnApplyWindowInsetsListener((view, insets) -> {
+            Insets room = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout() | WindowInsets.Type.ime());
+            view.setPadding(room.left, room.top, room.right, room.bottom);
+            return WindowInsets.CONSUMED;
+        });
+        setContentView(frame);
+        web.loadUrl(address(getIntent()));
+        // An older engine cannot read the app and would show its loading screen for ever.
+        Matcher chrome = Pattern.compile("Chrome/(\\d+)").matcher(settings.getUserAgentString());
+        if (chrome.find() && Integer.parseInt(chrome.group(1)) < 120) new AlertDialog.Builder(this).setCancelable(false)
+            .setMessage("Repertoire Forge needs Android System WebView 120 or later. This phone has version " + chrome.group(1) + ". Update it, then open the app again.")
+            .setPositiveButton("Open the Play Store", (d, w) -> { open(Uri.parse("https://play.google.com/store/apps/details?id=" + WebView.getCurrentWebViewPackage().packageName)); finish(); }).show();
+    }
+    /** The app's own address. When a sign-in comes back from the browser, Lichess's answer goes along (see src/lichess.js). */
+    private static String address(Intent intent) {
+        String answer = intent.getData() == null ? null : intent.getData().getEncodedQuery();
+        return "https://" + HOST + "/index.html" + (answer == null ? "" : "?" + answer);
+    }
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (intent.getData() != null) web.loadUrl(address(intent));
+    }
+    /** In a task of its own, so that a sign-in finds this one again. */
+    private void open(Uri uri) {
+        try { startActivity(new Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
+        catch (Exception e) { Toast.makeText(this, "No browser available", Toast.LENGTH_LONG).show(); }
     }
     private class ExportBridge {
         @JavascriptInterface public void saveFile(String name,String mime,String base64) {
@@ -99,6 +132,12 @@ public class MainActivity extends Activity {
             if(result==RESULT_OK&&data!=null&&data.getData()!=null){final Uri uri=data.getData();new Thread(()->{try(OutputStream out=getContentResolver().openOutputStream(uri)){if(out==null)throw new IOException("No output stream");out.write(bytes);runOnUiThread(()->Toast.makeText(this,"Export saved",Toast.LENGTH_SHORT).show());}catch(IOException e){runOnUiThread(()->Toast.makeText(this,"Export failed",Toast.LENGTH_LONG).show());}}).start();}
         }
     }
-    @Override public void onBackPressed(){if(web.canGoBack())web.goBack();else super.onBackPressed();}
+    /** Back closes a dialog first, then goes from section to section. */
+    @Override public void onBackPressed() {
+        web.evaluateJavascript("(d => Boolean(d) && !d.close())([...document.querySelectorAll('dialog[open]')].pop())", closed -> {
+            if ("true".equals(closed)) return;
+            if (web.canGoBack()) web.goBack(); else super.onBackPressed();
+        });
+    }
     @Override protected void onDestroy(){if(web!=null){web.removeJavascriptInterface("Android");web.destroy();}super.onDestroy();}
 }

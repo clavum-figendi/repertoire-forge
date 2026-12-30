@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
 - Pick 2100–2800 Elo in Look deeper to run Maia-3 on the current line. The existing Maia-2 groups remain available. Each model asks before its first load in a session.
 - Search Help from the ? button for examples, keyboard shortcuts and troubleshooting. Settings now fits narrow screens.
@@ -37,7 +37,8 @@
 - If the opening reference cannot be reached, an analysis keeps every game it could finish and the rest wait for Continue; it used to end without a result. A finished repertoire that is redone with other settings stays until the new one is complete. A dropped connection gets a second try, and a rate limit a minute of rest.
 - **Sign in with Lichess** (Settings, optional). Since March 2026 Lichess opens its database of players rated 2200+ to signed-in users only; signed in, you can use it as your opening reference again. Your own games download faster, too: Lichess sends 60 a second instead of 25. You sign in on lichess.org, the app asks for no permissions and never sees your password. The token stays on the device, no backup contains it, and signing out hands it back.
 - The opening explorer is asked at its current address, `explorer.lichess.org`. Masters works without a login.
-- Android wrapper: it lets the new address through, and serves Maia's runtime (`.mjs`) as a script.
+- **Android app.** It keeps clear of the status bar and the keyboard on Android 15 and later, where both used to cover it, follows the system's dark theme and has an icon. Back closes an open dialog before it changes the section. A sign-in with Lichess opens the browser and returns to the app. An update shows at the first start: the app no longer keeps the web version's offline copy (8 to 130 MB) in front of the files it carries. On a WebView that is too old it says so instead of loading for ever. It lets the explorer's new address through and serves Maia's runtime (`.mjs`) as a script.
+- Every push to `main` builds the APK and uses it on an emulator (`android/test-app.mjs`); a release publishes that very file.
 - Castling counts as theory. The explorer writes it as king takes rook (`e1h1`), which never matched the move in the game.
 - An analysis that ends in the background leaves you where you are: the card you are answering, the last grade to undo and the position in the explorer stay. It used to start all of them over.
 - A paused analysis keeps the cards of games it has not finished, with their review progress. Games that wait are marked "unfinished" in Games.

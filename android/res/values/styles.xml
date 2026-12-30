@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- The colour is the page's own (paper in src/style.css). It shows behind the system bars. -->
+    <style name="App" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#eef0f3</item>
+        <item name="android:statusBarColor">#eef0f3</item>
+        <item name="android:windowLightStatusBar">true</item>
+    </style>
+</resources>

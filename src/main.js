@@ -1655,6 +1655,12 @@ addEventListener('vite:preloadError', () => { if (!sessionStorage.getItem('reper
 async function registerOffline() {
   if (!('serviceWorker' in navigator) || !import.meta.env.PROD) return;
   try {
+    // The Android app carries its files itself. The copy that earlier versions of it kept would only hide an update.
+    if (globalThis.Android) {
+      for (const registration of await navigator.serviceWorker.getRegistrations()) await registration.unregister();
+      for (const key of await caches.keys()) await caches.delete(key);
+      return;
+    }
     const registration = await navigator.serviceWorker.register('./sw.js'); await navigator.serviceWorker.ready;
     const offline = ['engine/stockfish-17.1-lite-single-03e3232.js', 'engine/stockfish-17.1-lite-single-03e3232.wasm', 'vendor/sql-wasm.wasm', ...['w', 'b'].flatMap(c => [...'kqrbnp'].map(t => `pieces/${c}${t}.svg`))].map(p => new URL(p, location.href).href);
     const assets = [...offline, ...[...document.querySelectorAll('script[src],link[rel="stylesheet"],link[rel="modulepreload"]')].map(el => el.src || el.href)];
